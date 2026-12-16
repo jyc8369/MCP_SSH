@@ -89,7 +89,7 @@ Replace the example credentials before use. Configure the MCP client to launch `
 | `connect_timeout_secs` | 1–60, default `10`. |
 | `idle_timeout_secs` | 30–86400, default `1800`. |
 
-The repository's [`settings.json`](settings.json) is the source copy. Deploy it next to the executable. Environment variables (see below) take precedence over the file.
+The settings file is not stored in this repository. Keep it outside the repository and point the server at it with `SSH_SETTINGS_FILE`. Environment variables (see below) take precedence over the file.
 
 ## Environment variables
 
