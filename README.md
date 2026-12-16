@@ -78,6 +78,19 @@ Copy-Item .\host.example.json .\target\release\host.json
 
 Replace the example credentials before use. Configure the MCP client to launch `ssh-mcp.exe`; its working directory can be set independently because the default registry path is resolved beside the executable.
 
+## Settings file
+
+`settings.json` (beside the executable, or the file named by `SSH_SETTINGS_FILE`) holds non-secret settings. It is optional; a missing file means defaults. An invalid file stops the server at startup.
+
+| Key | Description |
+| --- | --- |
+| `host_file` | Host registry path. Relative paths are resolved from the settings file's directory. |
+| `default_user` | Fallback username, or `null`. |
+| `connect_timeout_secs` | 1–60, default `10`. |
+| `idle_timeout_secs` | 30–86400, default `1800`. |
+
+The repository's [`settings.json`](settings.json) is the source copy. Deploy it next to the executable. Environment variables (see below) take precedence over the file.
+
 ## Environment variables
 
 | Variable | Description |

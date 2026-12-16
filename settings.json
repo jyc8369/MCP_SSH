@@ -1,0 +1,6 @@
+{
+  "host_file": "/usr/local/lib/ssh-mcp/host.json",
+  "default_user": null,
+  "connect_timeout_secs": 10,
+  "idle_timeout_secs": 1800
+}

@@ -166,19 +166,24 @@ impl Handler for HostKeyChecker {
 #[tool_router]
 impl SshServer {
     fn new() -> Result<Self> {
+        let exe_dir = env::current_exe()
+            .ok()
+            .and_then(|path| path.parent().map(PathBuf::from))
+            .unwrap_or_else(|| env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+
+        // Settings file: SSH_SETTINGS_FILE, else settings.json beside the executable.
+        // Environment variables, when set, take precedence over the file.
+        let settings_path = env::var_os("SSH_SETTINGS_FILE")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| exe_dir.join("settings.json"));
+        let settings = load_settings(&settings_path)?;
+        let settings_dir = settings_path.parent().map(PathBuf::from).unwrap_or_else(|| exe_dir.clone());
+
         let registry_path = env::var_os("SSH_HOST_FILE")
             .or_else(|| env::var_os("SSH_SERVERS_FILE"))
             .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                env::current_exe()
-                    .ok()
-                    .and_then(|path| path.parent().map(|dir| dir.join("host.json")))
-                    .unwrap_or_else(|| {
-                        env::current_dir()
-                            .unwrap_or_else(|_| PathBuf::from("."))
-                            .join("host.json")
-                    })
-            });
+            .or_else(|| settings.host_file.map(|path| settings_dir.join(path)))
+            .unwrap_or_else(|| exe_dir.join("host.json"));
         let servers = load_registry(&registry_path)?;
 
         Ok(Self {
@@ -187,15 +192,20 @@ impl SshServer {
             registry_path,
             sessions: SessionStore(Arc::new(Mutex::new(HashMap::new()))),
             last_error: Arc::new(Mutex::new(None)),
-            default_user: env::var("SSH_USER").ok().filter(|v| !v.trim().is_empty()),
+            default_user: env::var("SSH_USER")
+                .ok()
+                .or(settings.default_user)
+                .filter(|v| !v.trim().is_empty()),
             connect_timeout_secs: env::var("SSH_CONNECT_TIMEOUT_SECS")
                 .ok()
                 .and_then(|v| v.parse().ok())
+                .or(settings.connect_timeout_secs)
                 .unwrap_or(10)
                 .clamp(1, 60),
             idle_timeout_secs: env::var("SSH_IDLE_TIMEOUT_SECS")
                 .ok()
                 .and_then(|v| v.parse().ok())
+                .or(settings.idle_timeout_secs)
                 .unwrap_or(DEFAULT_IDLE_TIMEOUT_SECS)
                 .clamp(30, 86_400),
         })
@@ -757,6 +767,26 @@ fn validate_host(host: &str) -> std::result::Result<(), String> {
     Ok(())
 }
 
+#[derive(Debug, Default, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct Settings {
+    /// Host registry path. Relative paths are resolved from the settings file's directory.
+    host_file: Option<PathBuf>,
+    default_user: Option<String>,
+    connect_timeout_secs: Option<u64>,
+    idle_timeout_secs: Option<u64>,
+}
+
+/// Reads the settings file. A missing file means no settings; an invalid file is an error.
+fn load_settings(path: &std::path::Path) -> Result<Settings> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => serde_json::from_str(&text)
+            .with_context(|| format!("invalid settings file {}", path.display())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Settings::default()),
+        Err(error) => Err(error).with_context(|| format!("cannot read {}", path.display())),
+    }
+}
+
 fn load_registry(path: &std::path::Path) -> Result<HashMap<String, RegisteredServer>> {
     if !path.exists() {
         return Ok(HashMap::new());
@@ -908,6 +938,34 @@ async fn main() -> Result<()> {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn settings_file_is_parsed_and_missing_file_means_defaults() {
+        let file = TestFile::new();
+        assert_eq!(load_settings(&file.0).unwrap(), Settings::default());
+
+        fs::write(
+            &file.0,
+            r#"{"host_file":"host.json","default_user":"ops","connect_timeout_secs":5,"idle_timeout_secs":600}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            load_settings(&file.0).unwrap(),
+            Settings {
+                host_file: Some(PathBuf::from("host.json")),
+                default_user: Some("ops".to_string()),
+                connect_timeout_secs: Some(5),
+                idle_timeout_secs: Some(600),
+            }
+        );
+    }
+
+    #[test]
+    fn settings_file_rejects_unknown_keys() {
+        let file = TestFile::new();
+        fs::write(&file.0, r#"{"host_fiel":"typo.json"}"#).unwrap();
+        assert!(load_settings(&file.0).is_err());
+    }
 
     struct TestFile(PathBuf);
 
