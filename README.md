@@ -35,7 +35,7 @@ Authentication supports these forms:
 {"type":"private_key","private_key_path":"C:\\Users\\you\\.ssh\\id_ed25519","passphrase":""}
 ```
 
-Use an absolute key path to avoid ambiguity about the process working directory. Before connecting, verify the SSH server fingerprint and add its key to the current user's `~/.ssh/known_hosts` file (`%USERPROFILE%\.ssh\known_hosts` on Windows). Unknown and changed keys are rejected; this server does not offer a prompt to trust a new key.
+Use an absolute key path to avoid ambiguity about the process working directory. Unknown server keys can be trusted with `trust_host_key` after verifying the fingerprint directly on the server. Changed keys are always rejected.
 
 Set `SSH_HOST_FILE` to override the adjacent `host.json` path. The older `SSH_SERVERS_FILE` variable is also supported; relative override paths are resolved from the MCP process's working directory. `host.json` is Git-ignored because it contains credentials; on Unix, make it mode 0600 (group/other access is rejected) and never commit it.
 
@@ -47,6 +47,7 @@ The registry is reloaded on every `list_servers` and `open_session` call. A vali
 | --- | --- |
 | `list_servers` | Reload the registry and list host names, authentication types, and active session counts. Credentials are not returned. |
 | `open_session` | Reload the registry, authenticate to a selected host, and return a reusable `session_id`. |
+| `trust_host_key` | Trust a server key only when the supplied fingerprint matches the key observed during an unauthenticated SSH handshake. Inputs: `server`, `fingerprint`. |
 | `send_command` | Run a single-line command in a session and return its output and exit code. |
 | `close_session` | Close a persistent SSH session. |
 | `debug` | Return the latest failure's UTC time, operation, host/session context, and details. |
@@ -54,6 +55,15 @@ The registry is reloaded on every `list_servers` and `open_session` call. A vali
 `send_command` uses the persistent shell by default, so directory changes and exported variables remain in effect for later commands. Set `isolated: true` to run a one-shot command without preserving shell changes. Isolated mode requires common POSIX shell utilities on the remote host, including `mktemp`, `cat`, and `rm`. The optional `timeout_secs` argument defaults to 30 seconds and is limited to 1–300 seconds. The command stdin is empty, so commands that read stdin (such as `cat`) receive EOF. Completion markers are plain text on the same output channel; the command cannot read them through stdin. Background jobs left running with `&` may write into later command results. Sessions expire after the configured idle timeout and close when the MCP process exits.
 
 The most recent failure is held in memory until another failure or process exit. Successful calls do not clear it. Nonzero remote command exit codes are recorded with their output. Command text and credentials are not recorded, but output from a failed remote command may be included and can contain sensitive data. Output is truncated at 64 KiB.
+
+## 알 수 없는 호스트 키 승인
+
+1. `open_session`을 호출했을 때 `Unknown server key (<알고리즘> SHA256:...)` 오류가 나오면, 서버 키를 아직 신뢰하지 않은 상태입니다.
+2. 대상 서버에 접속해 `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub`를 실행하고 지문을 직접 확인합니다. 오류 메시지의 지문을 그대로 복사하는 것은 확인이 아닙니다.
+3. `trust_host_key`에 `server`와 직접 확인한 `fingerprint`를 전달합니다. 관측된 키의 지문과 일치할 때만 키가 현재 사용자의 `~/.ssh/known_hosts`에 추가됩니다. 파일이 없으면 디렉터리와 파일은 각각 권한 `0700`과 `0600`으로 생성됩니다.
+4. `open_session`을 다시 호출합니다.
+
+이 확인은 인증 없이 SSH 핸드셰이크만 수행합니다. 서버 키가 변경되어 `Server key CHANGED` 오류가 발생한 경우에는 승인 대상이 아니며, `trust_host_key`로도 거부됩니다.
 
 ## Security
 

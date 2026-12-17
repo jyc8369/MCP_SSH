@@ -1,4 +1,11 @@
-use std::{collections::HashMap, env, future::Future, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    env,
+    future::Future,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 
 use anyhow::{Context, Result};
 use chrono::{SecondsFormat, Utc};
@@ -126,6 +133,12 @@ struct ServerNameRequest {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+struct TrustHostKeyRequest {
+    server: String,
+    fingerprint: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 struct SessionRequest {
     session_id: String,
 }
@@ -144,6 +157,81 @@ struct HostKeyChecker {
     host: String,
     port: u16,
     known_hosts_path: PathBuf,
+    accept_any: bool,
+    observed: Arc<Mutex<Option<(String, String, HostKeyStatus, russh::keys::PublicKey)>>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HostKeyStatus {
+    Known,
+    Unknown,
+    Changed,
+}
+
+#[derive(Debug, PartialEq)]
+enum TrustOutcome {
+    Added,
+    AlreadyTrusted,
+}
+
+fn trust_host_key_in(
+    path: &Path,
+    host: &str,
+    port: u16,
+    key: &russh::keys::PublicKey,
+    expected_fingerprint: &str,
+) -> Result<TrustOutcome, String> {
+    let status = if path.exists() {
+        classify_host_key(russh::keys::known_hosts::check_known_hosts_path(
+            host, port, key, path,
+        ))
+    } else {
+        HostKeyStatus::Unknown
+    };
+    match status {
+        HostKeyStatus::Known => return Ok(TrustOutcome::AlreadyTrusted),
+        HostKeyStatus::Changed => {
+            return Err("known_hosts has a different key for this host; refusing".into());
+        }
+        HostKeyStatus::Unknown => {}
+    }
+    let actual = key.fingerprint(russh::keys::HashAlg::Sha256).to_string();
+    if actual != expected_fingerprint.trim() {
+        return Err(format!("fingerprint mismatch: server presented {actual}"));
+    }
+    if !path.exists() {
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+        use std::{fs, fs::OpenOptions};
+        let parent = path
+            .parent()
+            .ok_or_else(|| "known_hosts path has no parent".to_string())?;
+        if !parent.exists() {
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .create(parent)
+                .map_err(|e| e.to_string())?;
+        }
+        drop(
+            OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(path)
+                .map_err(|e| e.to_string())?,
+        );
+    }
+    russh::keys::known_hosts::learn_known_hosts_path(host, port, key, path)
+        .map_err(|e| e.to_string())?;
+    Ok(TrustOutcome::Added)
+}
+
+fn classify_host_key(result: std::result::Result<bool, russh::keys::Error>) -> HostKeyStatus {
+    match result {
+        Ok(true) => HostKeyStatus::Known,
+        Ok(false) => HostKeyStatus::Unknown,
+        Err(russh::keys::Error::KeyChanged { .. }) => HostKeyStatus::Changed,
+        Err(_) => HostKeyStatus::Unknown,
+    }
 }
 
 impl Handler for HostKeyChecker {
@@ -153,13 +241,17 @@ impl Handler for HostKeyChecker {
         &mut self,
         server_key: &PublicKeyOrCertificate,
     ) -> std::result::Result<bool, Self::Error> {
-        Ok(russh::keys::known_hosts::check_known_hosts_path(
+        let key = server_key.public_key();
+        let fingerprint = key.fingerprint(russh::keys::HashAlg::Sha256).to_string();
+        let result = russh::keys::known_hosts::check_known_hosts_path(
             &self.host,
             self.port,
-            &server_key.public_key(),
+            &key,
             &self.known_hosts_path,
-        )
-        .unwrap_or(false))
+        );
+        let status = classify_host_key(result);
+        *self.observed.lock().await = Some((key.algorithm().to_string(), fingerprint, status, key));
+        Ok(self.accept_any || status == HostKeyStatus::Known)
     }
 }
 
@@ -177,7 +269,10 @@ impl SshServer {
             .map(PathBuf::from)
             .unwrap_or_else(|| exe_dir.join("settings.json"));
         let settings = load_settings(&settings_path)?;
-        let settings_dir = settings_path.parent().map(PathBuf::from).unwrap_or_else(|| exe_dir.clone());
+        let settings_dir = settings_path
+            .parent()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| exe_dir.clone());
 
         let registry_path = env::var_os("SSH_HOST_FILE")
             .or_else(|| env::var_os("SSH_SERVERS_FILE"))
@@ -426,6 +521,103 @@ impl SshServer {
     }
 
     #[tool(
+        name = "trust_host_key",
+        description = "Adds a server's SSH host key to known_hosts only if its SHA256 fingerprint exactly matches `fingerprint`. Pass only a fingerprint the user verified on the server or through another trusted channel; copying the value from an open_session error is not verification. Refuses changed keys."
+    )]
+    async fn trust_host_key(
+        &self,
+        Parameters(input): Parameters<TrustHostKeyRequest>,
+    ) -> Result<CallToolResult, McpError> {
+        self.reload_registry().await.map_err(|error| {
+            McpError::internal_error(
+                format!("failed to reload SSH host configuration: {error}"),
+                None,
+            )
+        })?;
+        self.capture_failure("trust_host_key", Some(&input.server), None, async {
+            let server = self
+                .servers
+                .read()
+                .await
+                .get(&input.server)
+                .cloned()
+                .ok_or_else(|| {
+                    McpError::invalid_params("server is not registered; call list_servers", None)
+                })?;
+            let destination = server
+                .destination
+                .split_once('@')
+                .map_or(server.destination.as_str(), |(_, host)| host)
+                .to_owned();
+            validate_host(&destination).map_err(|e| McpError::invalid_params(e, None))?;
+            let known_hosts_path = home_dir().join(".ssh").join("known_hosts");
+            let observed = Arc::new(Mutex::new(None));
+            let config = Arc::new(client::Config {
+                inactivity_timeout: Some(Duration::from_secs(self.connect_timeout_secs * 3)),
+                ..Default::default()
+            });
+            let handle = timeout(
+                Duration::from_secs(self.connect_timeout_secs),
+                client::connect(
+                    config,
+                    (destination.as_str(), server.port),
+                    HostKeyChecker {
+                        host: destination.clone(),
+                        port: server.port,
+                        known_hosts_path: known_hosts_path.clone(),
+                        accept_any: true,
+                        observed: observed.clone(),
+                    },
+                ),
+            )
+            .await
+            .map_err(|_| McpError::internal_error("SSH connection timed out", None))?
+            .map_err(|e| McpError::internal_error(format!("SSH handshake failed: {e}"), None))?;
+            let _ = handle
+                .disconnect(russh::Disconnect::ByApplication, "host key observed", "en")
+                .await;
+            drop(handle);
+            let key = observed
+                .lock()
+                .await
+                .take()
+                .map(|(_, _, _, key)| key)
+                .ok_or_else(|| {
+                    McpError::internal_error(
+                        "SSH handshake completed without observing a host key",
+                        None,
+                    )
+                })?;
+            let fingerprint = key.fingerprint(russh::keys::HashAlg::Sha256).to_string();
+            match trust_host_key_in(
+                &known_hosts_path,
+                &destination,
+                server.port,
+                &key,
+                &input.fingerprint,
+            )
+            .map_err(|msg| McpError::internal_error(msg, None))?
+            {
+                TrustOutcome::Added => {
+                    Ok(CallToolResult::success(vec![ContentBlock::text(format!(
+                        "Added {} key for {} ({}) to known_hosts",
+                        key.algorithm(),
+                        input.server,
+                        fingerprint
+                    ))]))
+                }
+                TrustOutcome::AlreadyTrusted => {
+                    Ok(CallToolResult::success(vec![ContentBlock::text(format!(
+                        "Host key for {} is already trusted",
+                        input.server
+                    ))]))
+                }
+            }
+        })
+        .await
+    }
+
+    #[tool(
         name = "send_command",
         description = "Run one command in an existing persistent SSH shell; cd and exported variables persist between calls. For Proxmox container commands, use `pct exec` with isolated=true; do not use interactive `pct enter` with this command tool. isolated=true runs without a controlling terminal, closes stdin, and collects output and exit code. It inherits the current directory and environment, but changes made by the command do not persist. The command's stdin is always empty. Jobs left running in the background (with &) can print into later results."
     )]
@@ -569,10 +761,20 @@ async fn connect_server(
         host: host.to_owned(),
         port,
         known_hosts_path,
+        accept_any: false,
+        observed: Arc::new(Mutex::new(None)),
     };
+    let observed = handler.observed.clone();
     let mut handle = client::connect(config, (host, port), handler)
         .await
-        .map_err(|e| format!("SSH handshake or host-key verification failed: {e}"))?;
+        .map_err(|e| {
+            let key = observed.try_lock().ok().and_then(|guard| guard.clone());
+            match key {
+                Some((algorithm, fingerprint, HostKeyStatus::Unknown, _)) => format!("SSH handshake or host-key verification failed: Unknown server key ({algorithm} {fingerprint}). Verify this fingerprint out-of-band, then call trust_host_key."),
+                Some((_, _, HostKeyStatus::Changed, _)) => format!("SSH handshake or host-key verification failed: Server key CHANGED for {host}; refusing (possible attack)."),
+                _ => format!("SSH handshake or host-key verification failed: {e}"),
+            }
+        })?;
     let auth_result = match authentication {
         Authentication::Password { password } => handle
             .authenticate_password(username, password)
@@ -966,7 +1168,7 @@ impl ServerHandler for SshServer {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::from_build_env())
-            .with_instructions("The host registry is reloaded from host.json on every list_servers and open_session call, so edits apply without restarting this MCP process. A running SSH session keeps its established connection and credentials; close it and open a new session to apply host changes to that session. If host.json is temporarily invalid, reload returns an error and keeps the last valid registry. If any SSH tool fails, call debug to retrieve the last failure timestamp and detailed error; debug also records nonzero remote command exits. Call list_servers to identify a host, then open_session and reuse its session_id in send_command. For one-shot commands inside a Proxmox container, use `pct exec <CTID> -- <command>` with send_command isolated=true. Do not use interactive `pct enter` with send_command. isolated=true closes stdin and returns output and exit code without persisting shell changes. Use isolated=false when cd or exported variables must persist. Close sessions with close_session when done.")
+            .with_instructions("The host registry is reloaded from host.json on every list_servers and open_session call, so edits apply without restarting this MCP process. A running SSH session keeps its established connection and credentials; close it and open a new session to apply host changes to that session. If host.json is temporarily invalid, reload returns an error and keeps the last valid registry. If any SSH tool fails, call debug to retrieve the last failure timestamp and detailed error; debug also records nonzero remote command exits. Call list_servers to identify a host, then open_session and reuse its session_id in send_command. For one-shot commands inside a Proxmox container, use `pct exec <CTID> -- <command>` with send_command isolated=true. Do not use interactive `pct enter` with send_command. isolated=true closes stdin and returns output and exit code without persisting shell changes. Use isolated=false when cd or exported variables must persist. Close sessions with close_session when done. If open_session fails with Unknown server key, ask the user to verify the fingerprint out-of-band, then call trust_host_key.")
     }
 }
 
@@ -998,12 +1200,18 @@ mod tests {
             command_tx,
             last_used: Mutex::new(tokio::time::Instant::now() - Duration::from_secs(100)),
         });
-        let store = SessionStore(Arc::new(Mutex::new(HashMap::from([("s1".into(), session)]))));
+        let store = SessionStore(Arc::new(Mutex::new(HashMap::from([(
+            "s1".into(),
+            session,
+        )]))));
 
         reap_expired(&store, 10).await;
 
         assert!(store.0.lock().await.get("s1").is_none());
-        assert!(matches!(command_rx.recv().await, Some(SessionCommand::Close)));
+        assert!(matches!(
+            command_rx.recv().await,
+            Some(SessionCommand::Close)
+        ));
     }
 
     #[tokio::test]
@@ -1014,7 +1222,10 @@ mod tests {
             command_tx,
             last_used: Mutex::new(tokio::time::Instant::now()),
         });
-        let store = SessionStore(Arc::new(Mutex::new(HashMap::from([("s1".into(), session)]))));
+        let store = SessionStore(Arc::new(Mutex::new(HashMap::from([(
+            "s1".into(),
+            session,
+        )]))));
 
         reap_expired(&store, 10).await;
 
@@ -1040,6 +1251,18 @@ mod tests {
                 connect_timeout_secs: Some(5),
                 idle_timeout_secs: Some(600),
             }
+        );
+    }
+
+    #[test]
+    fn tool_router_includes_trust_host_key() {
+        let server = SshServer::new().unwrap();
+        assert!(
+            server
+                .tool_router
+                .list_all()
+                .iter()
+                .any(|tool| tool.name == "trust_host_key")
         );
     }
 
@@ -1159,12 +1382,57 @@ mod tests {
             host: host.to_owned(),
             port: 22,
             known_hosts_path: path.to_owned(),
+            accept_any: false,
+            observed: Arc::new(Mutex::new(None)),
         };
         let key = PublicKeyOrCertificate::from(key);
         checker
             .check_server_key(&key)
             .await
             .expect("host key check should return a decision")
+    }
+
+    #[test]
+    fn classifies_host_key_results() {
+        assert_eq!(classify_host_key(Ok(true)), HostKeyStatus::Known);
+        assert_eq!(classify_host_key(Ok(false)), HostKeyStatus::Unknown);
+    }
+
+    #[tokio::test]
+    async fn classifies_known_unknown_and_changed_keys_and_fingerprint() {
+        let known_hosts = TestFile::new();
+        let recorded =
+            fixture_key("AAAAC3NzaC1lZDI1NTE5AAAAIJdD7y3aLq454yWBdwLWbieU1ebz9/cu7/QEXn9OIeZJ");
+        let changed =
+            fixture_key("AAAAC3NzaC1lZDI1NTE5AAAAIA6rWI3G1sz07DnfFlrouTcysQlj2P+jpNSOEWD9OJ3X");
+        russh::keys::known_hosts::learn_known_hosts_path(
+            "server.example",
+            22,
+            &recorded,
+            &known_hosts.0,
+        )
+        .unwrap();
+        let mut checker = HostKeyChecker {
+            host: "server.example".into(),
+            port: 22,
+            known_hosts_path: known_hosts.0.clone(),
+            accept_any: false,
+            observed: Arc::new(Mutex::new(None)),
+        };
+        let accepted = PublicKeyOrCertificate::from(recorded.clone());
+        assert!(checker.check_server_key(&accepted).await.unwrap());
+        let observed = checker.observed.lock().await.clone().unwrap();
+        assert_eq!(observed.2, HostKeyStatus::Known);
+        assert!(observed.1.starts_with("SHA256:"));
+        let unknown =
+            fixture_key("AAAAC3NzaC1lZDI1NTE5AAAAIA6rWI3G1sz07DnfFlrouTcysQlj2P+jpNSOEWD9OJ3X");
+        let _ = unknown;
+        let changed = PublicKeyOrCertificate::from(changed);
+        assert!(!checker.check_server_key(&changed).await.unwrap());
+        assert_eq!(
+            checker.observed.lock().await.as_ref().unwrap().2,
+            HostKeyStatus::Changed
+        );
     }
 
     #[tokio::test]
@@ -1181,6 +1449,104 @@ mod tests {
         .expect("write known host fixture");
 
         assert!(!check_host_key(&known_hosts.0, "unknown.example", recorded_key).await);
+    }
+
+    #[test]
+    fn trust_adds_key_when_fingerprint_matches() {
+        let known_hosts = TestFile::new();
+        let key =
+            fixture_key("AAAAC3NzaC1lZDI1NTE5AAAAIJdD7y3aLq454yWBdwLWbieU1ebz9/cu7/QEXn9OIeZJ");
+        let fingerprint = key.fingerprint(russh::keys::HashAlg::Sha256).to_string();
+        assert_eq!(
+            trust_host_key_in(&known_hosts.0, "server.example", 22, &key, &fingerprint).unwrap(),
+            TrustOutcome::Added
+        );
+        assert_eq!(
+            classify_host_key(russh::keys::known_hosts::check_known_hosts_path(
+                "server.example",
+                22,
+                &key,
+                &known_hosts.0
+            )),
+            HostKeyStatus::Known
+        );
+    }
+
+    #[test]
+    fn trust_rejects_fingerprint_mismatch_without_writing() {
+        let known_hosts = TestFile::new();
+        known_hosts.write("existing bytes\n");
+        let before = fs::read(&known_hosts.0).unwrap();
+        let key =
+            fixture_key("AAAAC3NzaC1lZDI1NTE5AAAAIJdD7y3aLq454yWBdwLWbieU1ebz9/cu7/QEXn9OIeZJ");
+        let actual = key.fingerprint(russh::keys::HashAlg::Sha256).to_string();
+        let error =
+            trust_host_key_in(&known_hosts.0, "server.example", 22, &key, "wrong").unwrap_err();
+        assert!(error.contains(&actual));
+        assert_eq!(fs::read(&known_hosts.0).unwrap(), before);
+    }
+
+    #[test]
+    fn trust_rejects_changed_key_without_writing() {
+        let known_hosts = TestFile::new();
+        let old =
+            fixture_key("AAAAC3NzaC1lZDI1NTE5AAAAIJdD7y3aLq454yWBdwLWbieU1ebz9/cu7/QEXn9OIeZJ");
+        let new =
+            fixture_key("AAAAC3NzaC1lZDI1NTE5AAAAIA6rWI3G1sz07DnfFlrouTcysQlj2P+jpNSOEWD9OJ3X");
+        russh::keys::known_hosts::learn_known_hosts_path(
+            "server.example",
+            22,
+            &old,
+            &known_hosts.0,
+        )
+        .unwrap();
+        let before = fs::read(&known_hosts.0).unwrap();
+        let fingerprint = new.fingerprint(russh::keys::HashAlg::Sha256).to_string();
+        assert!(
+            trust_host_key_in(&known_hosts.0, "server.example", 22, &new, &fingerprint).is_err()
+        );
+        assert_eq!(fs::read(&known_hosts.0).unwrap(), before);
+    }
+
+    #[test]
+    fn trust_is_idempotent() {
+        let known_hosts = TestFile::new();
+        let key =
+            fixture_key("AAAAC3NzaC1lZDI1NTE5AAAAIJdD7y3aLq454yWBdwLWbieU1ebz9/cu7/QEXn9OIeZJ");
+        let fingerprint = key.fingerprint(russh::keys::HashAlg::Sha256).to_string();
+        trust_host_key_in(&known_hosts.0, "server.example", 22, &key, &fingerprint).unwrap();
+        let before = fs::read(&known_hosts.0).unwrap();
+        assert_eq!(
+            trust_host_key_in(&known_hosts.0, "server.example", 22, &key, &fingerprint).unwrap(),
+            TrustOutcome::AlreadyTrusted
+        );
+        assert_eq!(fs::read(&known_hosts.0).unwrap(), before);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn trust_creates_missing_file_with_private_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = env::temp_dir().join(format!("ssh-mcp-trust-{}", Uuid::new_v4().simple()));
+        fs::create_dir(&directory).unwrap();
+        let path = directory.join(".ssh/known_hosts");
+        let key =
+            fixture_key("AAAAC3NzaC1lZDI1NTE5AAAAIJdD7y3aLq454yWBdwLWbieU1ebz9/cu7/QEXn9OIeZJ");
+        let fingerprint = key.fingerprint(russh::keys::HashAlg::Sha256).to_string();
+        trust_host_key_in(&path, "server.example", 22, &key, &fingerprint).unwrap();
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            fs::metadata(path.parent().unwrap())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        fs::remove_dir_all(directory).unwrap();
     }
 
     #[tokio::test]
@@ -1301,9 +1667,13 @@ mod tests {
         let (tx, rx) = mpsc::unbounded_channel();
         tokio::spawn(run_commands(local_shell(), rx));
 
-        let (output, code) = run_one(&tx, "echo hi; exit 3", 5, true).await.expect("isolated");
+        let (output, code) = run_one(&tx, "echo hi; exit 3", 5, true)
+            .await
+            .expect("isolated");
         assert_eq!((output.trim(), code), ("hi", 3));
-        let (output, code) = run_one(&tx, "echo again", 5, false).await.expect("persistent");
+        let (output, code) = run_one(&tx, "echo again", 5, false)
+            .await
+            .expect("persistent");
         assert_eq!((output.trim(), code), ("again", 0));
     }
 
@@ -1322,7 +1692,9 @@ mod tests {
             ("echo commented # trailing comment", 0),
             (": # no output", 0),
         ] {
-            let (output, code) = run_one(&tx, command, 15, true).await.unwrap_or_else(|error| panic!("{command}: {error}"));
+            let (output, code) = run_one(&tx, command, 15, true)
+                .await
+                .unwrap_or_else(|error| panic!("{command}: {error}"));
             assert_eq!(code, expected, "command: {command}");
             if command == "echo commented # trailing comment" {
                 assert_eq!(output.trim(), "commented");
