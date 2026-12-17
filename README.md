@@ -37,7 +37,7 @@ Authentication supports these forms:
 
 Use an absolute key path to avoid ambiguity about the process working directory. Before connecting, verify the SSH server fingerprint and add its key to the current user's `~/.ssh/known_hosts` file (`%USERPROFILE%\.ssh\known_hosts` on Windows). Unknown and changed keys are rejected; this server does not offer a prompt to trust a new key.
 
-Set `SSH_HOST_FILE` to override the adjacent `host.json` path. The older `SSH_SERVERS_FILE` variable is also supported; relative override paths are resolved from the MCP process's working directory. `host.json` is Git-ignored because it contains credentials; restrict its filesystem permissions and never commit it.
+Set `SSH_HOST_FILE` to override the adjacent `host.json` path. The older `SSH_SERVERS_FILE` variable is also supported; relative override paths are resolved from the MCP process's working directory. `host.json` is Git-ignored because it contains credentials; on Unix, make it mode 0600 (group/other access is rejected) and never commit it.
 
 The registry is reloaded on every `list_servers` and `open_session` call. A valid edit applies to the next call without restarting the process. If the file is temporarily invalid, the call reports a reload error and the last valid registry stays active. Existing sessions keep their original connection and credentials; close and reopen them to apply host changes.
 
@@ -51,7 +51,7 @@ The registry is reloaded on every `list_servers` and `open_session` call. A vali
 | `close_session` | Close a persistent SSH session. |
 | `debug` | Return the latest failure's UTC time, operation, host/session context, and details. |
 
-`send_command` uses the persistent shell by default, so directory changes and exported variables remain in effect for later commands. Set `isolated: true` to run a one-shot command without preserving shell changes. Isolated mode requires common POSIX shell utilities on the remote host, including `mktemp`, `cat`, and `rm`. The optional `timeout_secs` argument defaults to 30 seconds and is limited to 1–300 seconds. Sessions expire after the configured idle timeout and close when the MCP process exits.
+`send_command` uses the persistent shell by default, so directory changes and exported variables remain in effect for later commands. Set `isolated: true` to run a one-shot command without preserving shell changes. Isolated mode requires common POSIX shell utilities on the remote host, including `mktemp`, `cat`, and `rm`. The optional `timeout_secs` argument defaults to 30 seconds and is limited to 1–300 seconds. The command stdin is empty, so commands that read stdin (such as `cat`) receive EOF. Completion markers are plain text on the same output channel; the command cannot read them through stdin. Background jobs left running with `&` may write into later command results. Sessions expire after the configured idle timeout and close when the MCP process exits.
 
 The most recent failure is held in memory until another failure or process exit. Successful calls do not clear it. Nonzero remote command exit codes are recorded with their output. Command text and credentials are not recorded, but output from a failed remote command may be included and can contain sensitive data. Output is truncated at 64 KiB.
 

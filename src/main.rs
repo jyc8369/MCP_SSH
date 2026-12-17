@@ -427,7 +427,7 @@ impl SshServer {
 
     #[tool(
         name = "send_command",
-        description = "Run one command in an existing persistent SSH shell; cd and exported variables persist between calls. For Proxmox container commands, use `pct exec` with isolated=true; do not use interactive `pct enter` with this command tool. isolated=true runs without a controlling terminal, closes stdin, and collects output and exit code. It inherits the current directory and environment, but changes made by the command do not persist."
+        description = "Run one command in an existing persistent SSH shell; cd and exported variables persist between calls. For Proxmox container commands, use `pct exec` with isolated=true; do not use interactive `pct enter` with this command tool. isolated=true runs without a controlling terminal, closes stdin, and collects output and exit code. It inherits the current directory and environment, but changes made by the command do not persist. The command's stdin is always empty. Jobs left running in the background (with &) can print into later results."
     )]
     async fn send_command(
         &self,
@@ -460,15 +460,24 @@ impl SshServer {
                 .map_err(|_| {
                     McpError::internal_error("SSH session has ended; open a new session", None)
                 })?;
-            let (output, exit_code) = response
-                .await
-                .map_err(|_| {
-                    McpError::internal_error(
+            let (output, exit_code) = match response.await {
+                Ok(Ok(result)) => result,
+                Ok(Err(error)) => {
+                    // After a timeout the session loop ends and the shell is closed, so the
+                    // handle is dead. Drop it now instead of waiting for the idle reaper.
+                    if error.contains("timed out") {
+                        self.sessions.0.lock().await.remove(&input.session_id);
+                    }
+                    return Err(McpError::internal_error(error, None));
+                }
+                Err(_) => {
+                    self.sessions.0.lock().await.remove(&input.session_id);
+                    return Err(McpError::internal_error(
                         "SSH session closed before the command completed",
                         None,
-                    )
-                })?
-                .map_err(|error| McpError::internal_error(error, None))?;
+                    ));
+                }
+            };
             *handle.last_used.lock().await = tokio::time::Instant::now();
             if exit_code != 0 {
                 self.record_error(
@@ -613,10 +622,18 @@ async fn connect_server(
 
 async fn run_session<H: Handler<Error = russh::Error>>(
     ssh_handle: client::Handle<H>,
+    channel: impl AsyncRead + tokio::io::AsyncWrite + Unpin,
+    command_rx: mpsc::UnboundedReceiver<SessionCommand>,
+) {
+    let _keep_ssh_alive = ssh_handle;
+    run_commands(channel, command_rx).await;
+}
+
+/// Runs queued commands one at a time on an already initialized remote shell.
+async fn run_commands(
     mut channel: impl AsyncRead + tokio::io::AsyncWrite + Unpin,
     mut command_rx: mpsc::UnboundedReceiver<SessionCommand>,
 ) {
-    let _keep_ssh_alive = ssh_handle;
     while let Some(message) = command_rx.recv().await {
         match message {
             SessionCommand::Close => break,
@@ -630,7 +647,10 @@ async fn run_session<H: Handler<Error = russh::Error>>(
                 let command_input = if isolated {
                     isolated_command_script(&command, &marker)
                 } else {
-                    format!("{command}\nprintf '\\n{marker}:%s\\n' \"$?\"\n")
+                    // The command group runs in the current shell, so cd and exports persist.
+                    // Its stdin is /dev/null so a command that reads input cannot consume the
+                    // framing line that follows it.
+                    format!("{{ {command}\n}} </dev/null\nprintf '\\n{marker}:%s\\n' \"$?\"\n")
                 };
                 let result = async {
                     channel
@@ -679,20 +699,18 @@ async fn run_session<H: Handler<Error = russh::Error>>(
 fn isolated_command_script(command: &str, marker: &str) -> String {
     let suffix = Uuid::new_v4().simple().to_string().to_uppercase();
     let output_var = format!("__LITE_SSH_OUTPUT_{suffix}");
-    let status_var = format!("__LITE_SSH_STATUS_{suffix}");
     let pid_var = format!("__LITE_SSH_PID_{suffix}");
     let result_var = format!("__LITE_SSH_RESULT_{suffix}");
-    let child_result_var = format!("__LITE_SSH_CHILD_RESULT_{suffix}");
 
     format!(
         "if {output_var}=$(mktemp); then\n\
-         {status_var}=\"${{{output_var}}}.status\"\n\
-         ( {command}; {child_result_var}=$?; printf '%s\\n' \"${{{child_result_var}}}\" > \"${{{status_var}}}\" ) </dev/null >\"${{{output_var}}}\" 2>&1 &\n\
+         ( {command}\n) </dev/null >\"${{{output_var}}}\" 2>&1 &\n\
          {pid_var}=$!\n\
          wait \"${{{pid_var}}}\"\n\
-         {result_var}=$(cat \"${{{status_var}}}\" 2>/dev/null) || {result_var}=125\n\
+         {result_var}=$?\n\
+         case \"${{{result_var}}}\" in ''|*[!0-9]*) {result_var}=125 ;; esac\n\
          cat \"${{{output_var}}}\"\n\
-         rm -f \"${{{output_var}}}\" \"${{{status_var}}}\"\n\
+         rm -f \"${{{output_var}}}\"\n\
          printf '\\n{marker}:%s\\n' \"${{{result_var}}}\"\n\
          else\n\
          printf '\\n{marker}:125\\n'\n\
@@ -787,10 +805,34 @@ fn load_settings(path: &std::path::Path) -> Result<Settings> {
     }
 }
 
+/// The registry holds credentials. Refuse to use it when group or others can access it.
+#[cfg(unix)]
+fn check_registry_permissions(path: &std::path::Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = std::fs::metadata(path)
+        .with_context(|| format!("failed to inspect {}", path.display()))?
+        .permissions()
+        .mode();
+    if mode & 0o077 != 0 {
+        anyhow::bail!(
+            "{} is accessible by group or others (mode {:03o}); run chmod 600 on it",
+            path.display(),
+            mode & 0o777
+        );
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn check_registry_permissions(_path: &std::path::Path) -> Result<()> {
+    Ok(())
+}
+
 fn load_registry(path: &std::path::Path) -> Result<HashMap<String, RegisteredServer>> {
     if !path.exists() {
         return Ok(HashMap::new());
     }
+    check_registry_permissions(path)?;
     let raw = std::fs::read_to_string(path)
         .with_context(|| format!("failed to read {}", path.display()))?;
     let entries: HostFile = serde_json::from_str(&raw)
@@ -860,26 +902,35 @@ fn start_idle_reaper(sessions: SessionStore, idle_secs: u64) {
     tokio::spawn(async move {
         loop {
             sleep(Duration::from_secs(30)).await;
-            let snapshot: Vec<(String, Arc<SessionHandle>)> = {
-                let map = sessions.0.lock().await;
-                map.iter()
-                    .map(|(id, session)| (id.clone(), session.clone()))
-                    .collect()
-            };
-            let mut expired = Vec::new();
-            for (id, session) in snapshot {
-                if session.last_used.lock().await.elapsed().as_secs() >= idle_secs {
-                    expired.push(id);
-                }
-            }
-            let mut map = sessions.0.lock().await;
-            for id in expired {
-                if let Some(session) = map.remove(&id) {
-                    let _ = session.command_tx.send(SessionCommand::Close);
-                }
-            }
+            reap_expired(&sessions, idle_secs).await;
         }
     });
+}
+
+async fn reap_expired(sessions: &SessionStore, idle_secs: u64) {
+    let snapshot: Vec<(String, Arc<SessionHandle>)> = {
+        let map = sessions.0.lock().await;
+        map.iter()
+            .map(|(id, session)| (id.clone(), session.clone()))
+            .collect()
+    };
+    let mut expired = Vec::new();
+    for (id, session) in snapshot {
+        if session.last_used.lock().await.elapsed().as_secs() >= idle_secs {
+            expired.push(id);
+        }
+    }
+    let mut map = sessions.0.lock().await;
+    for id in expired {
+        // A command may have arrived since the snapshot; check again before closing.
+        let still_idle = match map.get(&id) {
+            Some(session) => session.last_used.lock().await.elapsed().as_secs() >= idle_secs,
+            None => false,
+        };
+        if still_idle && let Some(session) = map.remove(&id) {
+            let _ = session.command_tx.send(SessionCommand::Close);
+        }
+    }
 }
 
 fn default_port() -> u16 {
@@ -939,6 +990,38 @@ mod tests {
     use super::*;
     use std::fs;
 
+    #[tokio::test]
+    async fn reaper_closes_a_session_idle_past_the_limit() {
+        let (command_tx, mut command_rx) = mpsc::unbounded_channel();
+        let session = Arc::new(SessionHandle {
+            server_name: "alpha".into(),
+            command_tx,
+            last_used: Mutex::new(tokio::time::Instant::now() - Duration::from_secs(100)),
+        });
+        let store = SessionStore(Arc::new(Mutex::new(HashMap::from([("s1".into(), session)]))));
+
+        reap_expired(&store, 10).await;
+
+        assert!(store.0.lock().await.get("s1").is_none());
+        assert!(matches!(command_rx.recv().await, Some(SessionCommand::Close)));
+    }
+
+    #[tokio::test]
+    async fn reaper_keeps_a_recently_used_session() {
+        let (command_tx, mut command_rx) = mpsc::unbounded_channel();
+        let session = Arc::new(SessionHandle {
+            server_name: "alpha".into(),
+            command_tx,
+            last_used: Mutex::new(tokio::time::Instant::now()),
+        });
+        let store = SessionStore(Arc::new(Mutex::new(HashMap::from([("s1".into(), session)]))));
+
+        reap_expired(&store, 10).await;
+
+        assert!(store.0.lock().await.get("s1").is_some());
+        assert!(command_rx.try_recv().is_err());
+    }
+
     #[test]
     fn settings_file_is_parsed_and_missing_file_means_defaults() {
         let file = TestFile::new();
@@ -978,6 +1061,12 @@ mod tests {
 
         fn write(&self, contents: &str) {
             fs::write(&self.0, contents).expect("write test host registry");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&self.0, fs::Permissions::from_mode(0o600))
+                    .expect("restrict test host registry");
+            }
         }
     }
 
@@ -1110,5 +1199,174 @@ mod tests {
         .expect("write known host fixture");
 
         assert!(!check_host_key(&known_hosts.0, "server.example", changed_key).await);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn registry_accessible_by_group_or_others_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let registry = TestFile::new();
+        registry.write(HOST_A);
+        assert!(load_registry(&registry.0).is_ok());
+
+        fs::set_permissions(&registry.0, fs::Permissions::from_mode(0o640)).unwrap();
+        let error = load_registry(&registry.0).unwrap_err().to_string();
+        assert!(error.contains("chmod 600"), "unexpected error: {error}");
+    }
+
+    /// A local `sh` behind the same stream interface the SSH channel offers.
+    fn local_shell() -> tokio::io::DuplexStream {
+        use std::io::{Read, Write};
+        let (client_side, server_side) = tokio::io::duplex(64 * 1024);
+        let mut child = std::process::Command::new("sh")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("start local sh");
+        let mut child_in = child.stdin.take().unwrap();
+        let mut child_out = child.stdout.take().unwrap();
+        let (mut from_client, mut to_client) = tokio::io::split(server_side);
+        tokio::spawn(async move {
+            let mut buf = [0_u8; 4096];
+            loop {
+                match tokio::io::AsyncReadExt::read(&mut from_client, &mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if child_in.write_all(&buf[..n]).is_err() || child_in.flush().is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        let runtime = tokio::runtime::Handle::current();
+        tokio::task::spawn_blocking(move || {
+            let mut buf = [0_u8; 4096];
+            loop {
+                match child_out.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let wrote = runtime.block_on(tokio::io::AsyncWriteExt::write_all(
+                            &mut to_client,
+                            &buf[..n],
+                        ));
+                        if wrote.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+        });
+        client_side
+    }
+
+    async fn run_one(
+        tx: &mpsc::UnboundedSender<SessionCommand>,
+        command: &str,
+        timeout_secs: u64,
+        isolated: bool,
+    ) -> std::result::Result<(String, i32), String> {
+        let (reply, response) = oneshot::channel();
+        tx.send(SessionCommand::Run {
+            command: command.to_owned(),
+            timeout_secs,
+            isolated,
+            reply,
+        })
+        .map_err(|_| "session loop ended".to_owned())?;
+        response.await.map_err(|_| "no reply".to_owned())?
+    }
+
+    #[tokio::test]
+    async fn persistent_command_reading_stdin_does_not_consume_the_framing_line() {
+        let (tx, rx) = mpsc::unbounded_channel();
+        tokio::spawn(run_commands(local_shell(), rx));
+
+        let (output, code) = run_one(&tx, "cat", 5, false).await.expect("cat returns");
+        assert_eq!((output.trim(), code), ("", 0));
+
+        // The shell stays usable and keeps its state between commands.
+        run_one(&tx, "cd /tmp", 5, false).await.expect("cd");
+        let (output, code) = run_one(&tx, "pwd", 5, false).await.expect("pwd");
+        assert_eq!((output.trim(), code), ("/tmp", 0));
+        let (_, code) = run_one(&tx, "false", 5, false).await.expect("false");
+        assert_eq!(code, 1);
+    }
+
+    #[tokio::test]
+    async fn isolated_command_returns_output_and_exit_code() {
+        let (tx, rx) = mpsc::unbounded_channel();
+        tokio::spawn(run_commands(local_shell(), rx));
+
+        let (output, code) = run_one(&tx, "echo hi; exit 3", 5, true).await.expect("isolated");
+        assert_eq!((output.trim(), code), ("hi", 3));
+        let (output, code) = run_one(&tx, "echo again", 5, false).await.expect("persistent");
+        assert_eq!((output.trim(), code), ("again", 0));
+    }
+
+    #[tokio::test]
+    async fn isolated_command_preserves_exit_codes_and_trailing_comments() {
+        let (tx, rx) = mpsc::unbounded_channel();
+        tokio::spawn(run_commands(local_shell(), rx));
+        for (command, expected) in [
+            ("exit 0", 0),
+            ("exit 3", 3),
+            ("exit 42", 42),
+            ("definitely_not_a_command_xyz", 127),
+            ("sh -c 'kill -TERM $$'", 143),
+            ("exit 255", 255),
+            ("false", 1),
+            ("echo commented # trailing comment", 0),
+            (": # no output", 0),
+        ] {
+            let (output, code) = run_one(&tx, command, 15, true).await.unwrap_or_else(|error| panic!("{command}: {error}"));
+            assert_eq!(code, expected, "command: {command}");
+            if command == "echo commented # trailing comment" {
+                assert_eq!(output.trim(), "commented");
+            } else if command == "echo commented # trailing comment" {
+                assert_eq!(output.trim(), "");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn timed_out_command_ends_the_session_loop() {
+        let (tx, rx) = mpsc::unbounded_channel();
+        tokio::spawn(run_commands(local_shell(), rx));
+
+        let error = run_one(&tx, "sleep 5", 1, false).await.unwrap_err();
+        assert!(error.contains("timed out"), "unexpected error: {error}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(tx.is_closed(), "loop should have ended after the timeout");
+    }
+
+    #[tokio::test]
+    async fn session_is_dropped_from_the_map_after_a_command_timeout() {
+        let registry = TestFile::new();
+        registry.write(HOST_A);
+        let server = server_for(registry.0.clone());
+
+        let (command_tx, command_rx) = mpsc::unbounded_channel();
+        tokio::spawn(run_commands(local_shell(), command_rx));
+        let handle = Arc::new(SessionHandle {
+            server_name: "alpha".into(),
+            command_tx,
+            last_used: Mutex::new(tokio::time::Instant::now()),
+        });
+        server.sessions.0.lock().await.insert("s1".into(), handle);
+
+        let result = server
+            .send_command(Parameters(CommandRequest {
+                session_id: "s1".into(),
+                command: "sleep 5".into(),
+                timeout_secs: Some(1),
+                isolated: false,
+            }))
+            .await;
+        assert!(result.is_err());
+        assert!(server.sessions.0.lock().await.get("s1").is_none());
     }
 }
