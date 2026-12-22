@@ -5,7 +5,7 @@ use std::{
     io,
     net::SocketAddr,
     path::{Path, PathBuf},
-    sync::{Arc, Weak},
+    sync::Arc,
     time::Duration,
 };
 
@@ -48,7 +48,23 @@ struct SshServer {
     last_error: Arc<Mutex<Option<ErrorRecord>>>,
     default_user: Option<String>,
     connect_timeout_secs: u64,
-    idle_timeout_secs: u64,
+}
+
+/// State shared by every `SshServer` in one process (all HTTP MCP sessions and the stdio server):
+/// the SSH session store and the last-failure record. Created once in `main`.
+#[derive(Clone)]
+struct SharedState {
+    sessions: SessionStore,
+    last_error: Arc<Mutex<Option<ErrorRecord>>>,
+}
+
+impl SharedState {
+    fn new() -> Self {
+        Self {
+            sessions: SessionStore(Arc::new(Mutex::new(HashMap::new()))),
+            last_error: Arc::new(Mutex::new(None)),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -259,9 +275,16 @@ impl Handler for HostKeyChecker {
     }
 }
 
-#[tool_router]
-impl SshServer {
-    fn new() -> Result<Self> {
+/// Process-wide configuration resolved from the settings file and environment variables.
+struct Config {
+    registry_path: PathBuf,
+    default_user: Option<String>,
+    connect_timeout_secs: u64,
+    idle_timeout_secs: u64,
+}
+
+impl Config {
+    fn load() -> Result<Self> {
         let exe_dir = env::current_exe()
             .ok()
             .and_then(|path| path.parent().map(PathBuf::from))
@@ -283,14 +306,9 @@ impl SshServer {
             .map(PathBuf::from)
             .or_else(|| settings.host_file.map(|path| settings_dir.join(path)))
             .unwrap_or_else(|| exe_dir.join("host.json"));
-        let servers = load_registry(&registry_path)?;
 
         Ok(Self {
-            tool_router: Self::tool_router(),
-            servers: Arc::new(RwLock::new(servers)),
             registry_path,
-            sessions: SessionStore(Arc::new(Mutex::new(HashMap::new()))),
-            last_error: Arc::new(Mutex::new(None)),
             default_user: env::var("SSH_USER")
                 .ok()
                 .or(settings.default_user)
@@ -307,6 +325,27 @@ impl SshServer {
                 .or(settings.idle_timeout_secs)
                 .unwrap_or(DEFAULT_IDLE_TIMEOUT_SECS)
                 .clamp(30, 86_400),
+        })
+    }
+}
+
+#[tool_router]
+impl SshServer {
+    /// Builds one handler. The session store and failure record come from `shared`, so every
+    /// handler in the process sees the same SSH sessions and `debug` record. The registry snapshot
+    /// is loaded per handler, as before, and reloaded on each list_servers/open_session call.
+    fn new(shared: &SharedState) -> Result<Self> {
+        let config = Config::load()?;
+        let servers = load_registry(&config.registry_path)?;
+
+        Ok(Self {
+            tool_router: Self::tool_router(),
+            servers: Arc::new(RwLock::new(servers)),
+            registry_path: config.registry_path,
+            sessions: shared.sessions.clone(),
+            last_error: shared.last_error.clone(),
+            default_user: config.default_user,
+            connect_timeout_secs: config.connect_timeout_secs,
         })
     }
 
@@ -1104,17 +1143,13 @@ fn home_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
-/// Closes idle SSH sessions every 30 seconds. It holds only a weak reference, so it stops
-/// once the server handler that owned the session store is dropped (its MCP session ended).
-fn start_idle_reaper(
-    sessions: Weak<Mutex<HashMap<String, Arc<SessionHandle>>>>,
-    idle_secs: u64,
-) {
+/// Closes idle SSH sessions every 30 seconds. Started once per process for the shared store; it
+/// holds a strong reference because the store lives as long as the process.
+fn start_idle_reaper(sessions: SessionStore, idle_secs: u64) {
     tokio::spawn(async move {
         loop {
             sleep(Duration::from_secs(30)).await;
-            let Some(map) = sessions.upgrade() else { break };
-            reap_expired(&SessionStore(map), idle_secs).await;
+            reap_expired(&sessions, idle_secs).await;
         }
     });
 }
@@ -1197,7 +1232,8 @@ Environment:
 
 HTTP mode has no authentication: bind only to a host-internal private address (access control is the network).
 Requests to /mcp are served without credentials; GET /healthz returns ok.
-Each HTTP MCP session gets its own SSH sessions and failure record.
+HTTP clients share one set of SSH sessions and one failure record (debug) per server process.
+Session ids are random UUIDs; restrict network access to trusted hosts.
 ";
 
 #[derive(Debug, PartialEq)]
@@ -1229,14 +1265,6 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Cli> {
     Ok(cli)
 }
 
-/// Builds the server state for one MCP session: its own registry snapshot, SSH sessions,
-/// and last-failure record. Nothing is shared between sessions.
-fn new_session_server() -> Result<SshServer> {
-    let server = SshServer::new()?;
-    start_idle_reaper(Arc::downgrade(&server.sessions.0), server.idle_timeout_secs);
-    Ok(server)
-}
-
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = parse_args(env::args().skip(1))?;
@@ -1244,15 +1272,19 @@ async fn main() -> Result<()> {
         print!("{HELP}");
         return Ok(());
     }
+    // One shared store and one idle reaper per process. Every MCP session handler clones this state.
+    let config = Config::load()?;
+    let shared = SharedState::new();
+    start_idle_reaper(shared.sessions.clone(), config.idle_timeout_secs);
     match cli.http {
         Some(addr) => {
-            http::serve(addr, || {
-                new_session_server().map_err(|error| io::Error::other(format!("{error:#}")))
+            http::serve(addr, move || {
+                SshServer::new(&shared).map_err(|error| io::Error::other(format!("{error:#}")))
             })
             .await?
         }
         None => {
-            let service = new_session_server()?
+            let service = SshServer::new(&shared)?
                 .serve(stdio())
                 .await
                 .context("failed to start stdio MCP transport")?;
@@ -1334,7 +1366,7 @@ mod tests {
 
     #[test]
     fn tool_router_includes_trust_host_key() {
-        let server = SshServer::new().unwrap();
+        let server = SshServer::new(&SharedState::new()).unwrap();
         assert!(
             server
                 .tool_router
@@ -1378,15 +1410,15 @@ mod tests {
     }
 
     fn server_for(path: PathBuf) -> SshServer {
+        let shared = SharedState::new();
         SshServer {
             tool_router: SshServer::tool_router(),
             servers: Arc::new(RwLock::new(HashMap::new())),
             registry_path: path,
-            sessions: SessionStore(Arc::new(Mutex::new(HashMap::new()))),
-            last_error: Arc::new(Mutex::new(None)),
+            sessions: shared.sessions,
+            last_error: shared.last_error,
             default_user: None,
             connect_timeout_secs: 1,
-            idle_timeout_secs: DEFAULT_IDLE_TIMEOUT_SECS,
         }
     }
 

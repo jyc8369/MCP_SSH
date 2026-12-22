@@ -9,7 +9,7 @@ Rust-based MCP server that opens persistent SSH shell sessions over stdio (defau
 - Run commands in persistent sessions or as isolated one-shot commands.
 - Record the most recent tool failure for inspection with `debug`.
 - Reject unknown or changed SSH server keys.
-- Serve MCP over stdio (default) or streamable HTTP at `/mcp`; each HTTP MCP session gets its own SSH sessions and failure record.
+- Serve MCP over stdio (default) or streamable HTTP at `/mcp`; in HTTP mode all clients of the server share its SSH sessions and failure record.
 
 ## Configuration
 
@@ -72,7 +72,7 @@ The most recent failure is held in memory until another failure or process exit.
 
 HTTP mode has no authentication. Access control is the network: bind only to a host-internal private address (for example a Proxmox private bridge IP), never to a public interface. Requests to `/mcp` need no credentials, and `GET /healthz` returns `200 ok`.
 
-Each MCP session gets its own server handler, with its own open SSH sessions and last-failure record, so one client cannot use or see another client's SSH sessions or `debug` output. Closing an MCP session drops its handler and closes its SSH connections. Host passwords and keys are never logged.
+All MCP sessions of one server process share one set of SSH sessions and one last-failure record (`debug`). Any client that can reach the server can use the SSH sessions opened by another client and read its `debug` output. Session ids are random UUIDs, which limits accidental use but is not an access control. Restrict network access to trusted hosts only. Each MCP session still gets its own handler and registry snapshot, and closing an MCP session does not close SSH sessions opened through the shared store; they close on `close_session`, on idle timeout, or when the process exits. Host passwords and keys are never logged.
 
 Binding `0.0.0.0` or `[::]` is allowed but logs a warning that there is no authentication, so the address must be on a private network. The server speaks plain HTTP only.
 

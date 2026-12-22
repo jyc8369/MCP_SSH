@@ -2,7 +2,8 @@
 //! host-internal private address.
 //!
 //! Self-contained: nothing here depends on the SSH server types. `serve` takes a
-//! session factory, so each MCP session gets its own handler instance.
+//! handler factory; each MCP session gets its own handler instance, and the factory decides
+//! which state those handlers share.
 
 use anyhow::{Context, Result};
 use axum::{Router, routing::get};
@@ -10,7 +11,8 @@ use rmcp::{ServerHandler, transport::streamable_http_server::{StreamableHttpServ
 use std::{io, net::SocketAddr, sync::Arc};
 use tokio::net::TcpListener;
 
-/// Serves MCP over streamable HTTP at `/mcp` and `/healthz` on `addr`. `factory` runs once per MCP session.
+/// Serves MCP over streamable HTTP at `/mcp` and `/healthz` on `addr`. `factory` runs once per MCP session;
+/// handlers it returns may share state.
 pub async fn serve<S, F>(addr: SocketAddr, factory: F) -> Result<()>
 where
     S: ServerHandler + Send + 'static,

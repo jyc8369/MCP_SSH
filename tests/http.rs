@@ -120,34 +120,41 @@ fn expected_tools() -> Vec<String> {
 }
 
 #[tokio::test]
-async fn sessions_are_isolated_per_client() {
-    let (server, _dir) = start_server("isolation").await;
+async fn sessions_and_debug_record_are_shared_across_clients() {
+    let (server, _dir) = start_server("shared").await;
     let client = reqwest::Client::new();
     let a = open_mcp_session(&client, &server.addr).await;
     let b = open_mcp_session(&client, &server.addr).await;
+    assert_ne!(a, b, "the two clients must be separate MCP sessions");
 
-    // Both sessions see the same registry, each through its own handler.
-    for session in [&a, &b] {
-        let msg = call_tool(&client, &server.addr, session, 10, "list_servers", json!({})).await;
+    // list_servers works in both MCP sessions and reports the registry.
+    for (session, id) in [(&a, 10), (&b, 11)] {
+        let msg = call_tool(&client, &server.addr, session, id, "list_servers", json!({})).await;
         assert!(msg["error"].is_null(), "list_servers failed: {msg}");
         assert!(result_text(&msg).contains("alpha"), "list_servers: {msg}");
+        assert!(result_text(&msg).contains("active sessions: 0"), "list_servers: {msg}");
     }
 
-    // A fails to open a session on a host that is not registered. This is recorded in A's handler only.
-    let failed = call_tool(&client, &server.addr, &a, 11, "open_session", json!({"server":"ghost"})).await;
+    // Before any failure, B's debug reports no record.
+    let b_before = result_text(&call_tool(&client, &server.addr, &b, 12, "debug", json!({})).await);
+    assert!(b_before.contains("No SSH MCP failures"), "B debug before failure: {b_before}");
+
+    // A fails to open a session on a host that is not registered. The failure is recorded
+    // in the store shared by the whole process, so B's debug must show it.
+    let failed = call_tool(&client, &server.addr, &a, 13, "open_session", json!({"server":"ghost"})).await;
     assert!(!failed["error"].is_null(), "open_session on unknown host should fail: {failed}");
-    let a_debug = result_text(&call_tool(&client, &server.addr, &a, 12, "debug", json!({})).await);
+    let a_debug = result_text(&call_tool(&client, &server.addr, &a, 14, "debug", json!({})).await);
     assert!(a_debug.contains("open_session") && a_debug.contains("ghost"), "A debug: {a_debug}");
+    let b_debug = result_text(&call_tool(&client, &server.addr, &b, 15, "debug", json!({})).await);
+    assert!(b_debug.contains("open_session") && b_debug.contains("ghost"), "B debug did not see A's failure: {b_debug}");
 
-    // B has no failure record, so it must not see A's failure.
-    let b_debug = result_text(&call_tool(&client, &server.addr, &b, 13, "debug", json!({})).await);
-    assert!(b_debug.contains("No SSH MCP failures"), "B debug leaked state: {b_debug}");
-
-    // A session_id that does not exist in a handler is rejected, including one from another session.
-    let bogus = call_tool(&client, &server.addr, &b, 14, "send_command", json!({"session_id":"00000000-0000-0000-0000-000000000000","command":"true"})).await;
+    // Unknown session ids are still rejected from any client, and list_servers still works.
+    let bogus = call_tool(&client, &server.addr, &b, 16, "send_command", json!({"session_id":"00000000-0000-0000-0000-000000000000","command":"true"})).await;
     assert!(!bogus["error"].is_null(), "unknown session_id should be rejected: {bogus}");
-    let close = call_tool(&client, &server.addr, &b, 15, "close_session", json!({"session_id":"00000000-0000-0000-0000-000000000000"})).await;
+    let close = call_tool(&client, &server.addr, &b, 17, "close_session", json!({"session_id":"00000000-0000-0000-0000-000000000000"})).await;
     assert!(!close["error"].is_null() || close["result"]["isError"] == json!(true), "close_session of unknown id: {close}");
+    let list = call_tool(&client, &server.addr, &a, 18, "list_servers", json!({})).await;
+    assert!(result_text(&list).contains("alpha"), "list_servers after failures: {list}");
 }
 
 #[tokio::test]
