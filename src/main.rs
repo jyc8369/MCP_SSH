@@ -1186,34 +1186,30 @@ const HELP: &str = "ssh-mcp: registry-driven SSH sessions MCP server
 
 Usage:
   ssh-mcp                           serve MCP over stdio (default)
-  ssh-mcp --http <ADDR:PORT> --token-file <PATH>
-                                    serve MCP over streamable HTTP at /mcp
+  ssh-mcp --http <ADDR:PORT>        serve MCP over streamable HTTP at /mcp
 
 Options:
   --http <ADDR:PORT>    listen on ADDR:PORT (e.g. 127.0.0.1:8787) instead of stdio
-  --token-file <PATH>   bearer token file, required with --http; must be mode 600 or stricter
   -h, --help            show this help
 
 Environment:
   SSH_SETTINGS_FILE     settings.json path (default: settings.json next to the executable)
 
-HTTP mode: every request to /mcp needs `Authorization: Bearer <token>`; GET /healthz returns ok.
+HTTP mode has no authentication: bind only to a host-internal private address (access control is the network).
+Requests to /mcp are served without credentials; GET /healthz returns ok.
 Each HTTP MCP session gets its own SSH sessions and failure record.
-Token file: one `label:token` per line, token at least 32 characters, `#` comments allowed.
 ";
 
 #[derive(Debug, PartialEq)]
 struct Cli {
     help: bool,
     http: Option<SocketAddr>,
-    token_file: Option<PathBuf>,
 }
 
 fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Cli> {
     let mut cli = Cli {
         help: false,
         http: None,
-        token_file: None,
     };
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
@@ -1227,19 +1223,8 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Cli> {
                     format!("invalid --http address {value}; use IP:PORT, e.g. 127.0.0.1:8787")
                 })?);
             }
-            "--token-file" => {
-                cli.token_file = Some(PathBuf::from(
-                    args.next().context("--token-file needs a path")?,
-                ))
-            }
             other => anyhow::bail!("unknown argument {other}; run with --help"),
         }
-    }
-    if cli.http.is_some() && cli.token_file.is_none() {
-        anyhow::bail!("--http requires --token-file <PATH>");
-    }
-    if cli.http.is_none() && cli.token_file.is_some() {
-        anyhow::bail!("--token-file is only used with --http");
     }
     Ok(cli)
 }
@@ -1259,19 +1244,14 @@ async fn main() -> Result<()> {
         print!("{HELP}");
         return Ok(());
     }
-    // Validate the token file before anything else so a bad token file never starts a listener.
-    let clients = match &cli.token_file {
-        Some(path) => Some(http::load_token_file(path)?),
-        None => None,
-    };
-    match (cli.http, clients) {
-        (Some(addr), Some(clients)) => {
-            http::serve(addr, clients, || {
+    match cli.http {
+        Some(addr) => {
+            http::serve(addr, || {
                 new_session_server().map_err(|error| io::Error::other(format!("{error:#}")))
             })
             .await?
         }
-        _ => {
+        None => {
             let service = new_session_server()?
                 .serve(stdio())
                 .await

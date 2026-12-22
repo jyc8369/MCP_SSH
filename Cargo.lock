@@ -2265,7 +2265,6 @@ dependencies = [
  "russh",
  "serde",
  "serde_json",
- "subtle",
  "tokio",
  "uuid",
 ]
