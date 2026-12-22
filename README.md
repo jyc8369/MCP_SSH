@@ -1,6 +1,6 @@
 # SSH MCP
 
-Rust-based MCP server that opens persistent SSH shell sessions over stdio. It supports password and private-key authentication, and checks server keys against the current user's `known_hosts` file.
+Rust-based MCP server that opens persistent SSH shell sessions over stdio (default) or streamable HTTP with bearer-token auth. It supports password and private-key authentication, and checks server keys against the current user's `known_hosts` file.
 
 ## Features
 
@@ -9,6 +9,7 @@ Rust-based MCP server that opens persistent SSH shell sessions over stdio. It su
 - Run commands in persistent sessions or as isolated one-shot commands.
 - Record the most recent tool failure for inspection with `debug`.
 - Reject unknown or changed SSH server keys.
+- Serve MCP over stdio (default) or streamable HTTP at `/mcp`; each HTTP MCP session gets its own SSH sessions and failure record.
 
 ## Configuration
 
@@ -65,11 +66,29 @@ The most recent failure is held in memory until another failure or process exit.
 
 이 확인은 인증 없이 SSH 핸드셰이크만 수행합니다. 서버 키가 변경되어 `Server key CHANGED` 오류가 발생한 경우에는 승인 대상이 아니며, `trust_host_key`로도 거부됩니다.
 
+## HTTP mode
+
+`ssh-mcp --http 127.0.0.1:8787 --token-file /absolute/path/to/tokens.txt` serves MCP over streamable HTTP at `http://127.0.0.1:8787/mcp`. With no arguments the server still uses stdio, as before. `--token-file` is required with `--http`, and `--token-file` without `--http` is an error. The server refuses to start with a bad token file. `--help` lists the options.
+
+Token file: one client per line, `label:token`. The label is 1 to 32 characters from `A-Z`, `a-z`, `0-9`, `_`, and `-`. The token is at least 32 printable ASCII characters. Blank lines and `#` comments are allowed. Duplicate labels or tokens are rejected. Restrict the file with `chmod 600`; the server refuses to start if group or others have any access.
+
+```text
+laptop:REPLACE_WITH_A_RANDOM_TOKEN_OF_AT_LEAST_32_CHARACTERS
+```
+
+Generate a token with, for example, `openssl rand -hex 32`.
+
+Every request to `/mcp` must send `Authorization: Bearer <token>`. A missing or unknown token gets `401 Unauthorized` with an empty body. `GET /healthz` returns `200 ok` without authentication and reveals nothing else.
+
+Each MCP session gets its own server handler, with its own open SSH sessions and last-failure record, so one client cannot use or see another client's SSH sessions or `debug` output. Closing an MCP session drops its handler and closes its SSH connections. Each authenticated request writes one stderr line with the client label, for example `ssh-mcp: http client=laptop method=POST`. Tokens, host passwords, and keys are never logged.
+
+Binding `0.0.0.0` or `[::]` is allowed but logs a warning. The bearer token is then the only protection. The server speaks plain HTTP, so for remote use put it behind a TLS reverse proxy and a firewall.
+
 ## Security
 
 Anyone who can call this MCP's tools can run arbitrary remote commands with the permissions of a registered SSH account. There is no command allowlist or per-command confirmation. Do not register a root account; use a dedicated, restricted account with only the permissions the MCP needs, and register only approved hosts.
 
-This server uses MCP over stdio and does not listen for network connections. Publishing this repository on GitHub does not by itself expose the running MCP process. Access depends on who can invoke the configured local process and on the credentials in the local, Git-ignored `host.json`.
+By default this server uses MCP over stdio and does not listen for network connections. With `--http` it listens on the address you give, and every `/mcp` request must carry a valid bearer token (see HTTP mode). Publishing this repository on GitHub does not by itself expose the running MCP process. Access depends on who can invoke the configured local process and on the credentials in the local, Git-ignored `host.json`.
 
 ## Build and test
 

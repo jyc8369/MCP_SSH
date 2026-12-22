@@ -3,16 +3,21 @@ name = "ssh-mcp"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.89"
-description = "Registry-driven SSH sessions over MCP stdio"
+description = "Registry-driven SSH sessions over MCP stdio or streamable HTTP"
 license = "MIT"
 repository = "https://github.com/jyc8369/MCP_SSH"
 
 [dependencies]
 anyhow = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
-rmcp = { version = "3.5", features = ["server", "transport-io"] }
+rmcp = { version = "3.5", features = ["server", "transport-io", "transport-streamable-http-server"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+subtle = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 russh = { version = "0.63.3", default-features = false, features = ["flate2", "ring", "rsa"] }
-tokio = { version = "1", features = ["io-util", "macros", "rt-multi-thread", "sync", "time"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
 uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }

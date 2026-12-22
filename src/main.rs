@@ -2,8 +2,10 @@ use std::{
     collections::HashMap,
     env,
     future::Future,
+    io,
+    net::SocketAddr,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Weak},
     time::Duration,
 };
 
@@ -28,6 +30,8 @@ use tokio::{
     time::{sleep, timeout},
 };
 use uuid::Uuid;
+
+mod http;
 
 const MAX_OUTPUT_BYTES: usize = 64 * 1024;
 const MAX_BUFFER_BYTES: usize = MAX_OUTPUT_BYTES * 2;
@@ -1100,11 +1104,17 @@ fn home_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
-fn start_idle_reaper(sessions: SessionStore, idle_secs: u64) {
+/// Closes idle SSH sessions every 30 seconds. It holds only a weak reference, so it stops
+/// once the server handler that owned the session store is dropped (its MCP session ended).
+fn start_idle_reaper(
+    sessions: Weak<Mutex<HashMap<String, Arc<SessionHandle>>>>,
+    idle_secs: u64,
+) {
     tokio::spawn(async move {
         loop {
             sleep(Duration::from_secs(30)).await;
-            reap_expired(&sessions, idle_secs).await;
+            let Some(map) = sessions.upgrade() else { break };
+            reap_expired(&SessionStore(map), idle_secs).await;
         }
     });
 }
@@ -1172,18 +1182,106 @@ impl ServerHandler for SshServer {
     }
 }
 
+const HELP: &str = "ssh-mcp: registry-driven SSH sessions MCP server
+
+Usage:
+  ssh-mcp                           serve MCP over stdio (default)
+  ssh-mcp --http <ADDR:PORT> --token-file <PATH>
+                                    serve MCP over streamable HTTP at /mcp
+
+Options:
+  --http <ADDR:PORT>    listen on ADDR:PORT (e.g. 127.0.0.1:8787) instead of stdio
+  --token-file <PATH>   bearer token file, required with --http; must be mode 600 or stricter
+  -h, --help            show this help
+
+Environment:
+  SSH_SETTINGS_FILE     settings.json path (default: settings.json next to the executable)
+
+HTTP mode: every request to /mcp needs `Authorization: Bearer <token>`; GET /healthz returns ok.
+Each HTTP MCP session gets its own SSH sessions and failure record.
+Token file: one `label:token` per line, token at least 32 characters, `#` comments allowed.
+";
+
+#[derive(Debug, PartialEq)]
+struct Cli {
+    help: bool,
+    http: Option<SocketAddr>,
+    token_file: Option<PathBuf>,
+}
+
+fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Cli> {
+    let mut cli = Cli {
+        help: false,
+        http: None,
+        token_file: None,
+    };
+    let mut args = args.into_iter();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "-h" | "--help" => cli.help = true,
+            "--http" => {
+                let value = args
+                    .next()
+                    .context("--http needs an address such as 127.0.0.1:8787")?;
+                cli.http = Some(value.parse().with_context(|| {
+                    format!("invalid --http address {value}; use IP:PORT, e.g. 127.0.0.1:8787")
+                })?);
+            }
+            "--token-file" => {
+                cli.token_file = Some(PathBuf::from(
+                    args.next().context("--token-file needs a path")?,
+                ))
+            }
+            other => anyhow::bail!("unknown argument {other}; run with --help"),
+        }
+    }
+    if cli.http.is_some() && cli.token_file.is_none() {
+        anyhow::bail!("--http requires --token-file <PATH>");
+    }
+    if cli.http.is_none() && cli.token_file.is_some() {
+        anyhow::bail!("--token-file is only used with --http");
+    }
+    Ok(cli)
+}
+
+/// Builds the server state for one MCP session: its own registry snapshot, SSH sessions,
+/// and last-failure record. Nothing is shared between sessions.
+fn new_session_server() -> Result<SshServer> {
+    let server = SshServer::new()?;
+    start_idle_reaper(Arc::downgrade(&server.sessions.0), server.idle_timeout_secs);
+    Ok(server)
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
-    let server = SshServer::new()?;
-    start_idle_reaper(server.sessions.clone(), server.idle_timeout_secs);
-    let service = server
-        .serve(stdio())
-        .await
-        .context("failed to start stdio MCP transport")?;
-    service
-        .waiting()
-        .await
-        .context("MCP server stopped unexpectedly")?;
+    let cli = parse_args(env::args().skip(1))?;
+    if cli.help {
+        print!("{HELP}");
+        return Ok(());
+    }
+    // Validate the token file before anything else so a bad token file never starts a listener.
+    let clients = match &cli.token_file {
+        Some(path) => Some(http::load_token_file(path)?),
+        None => None,
+    };
+    match (cli.http, clients) {
+        (Some(addr), Some(clients)) => {
+            http::serve(addr, clients, || {
+                new_session_server().map_err(|error| io::Error::other(format!("{error:#}")))
+            })
+            .await?
+        }
+        _ => {
+            let service = new_session_server()?
+                .serve(stdio())
+                .await
+                .context("failed to start stdio MCP transport")?;
+            service
+                .waiting()
+                .await
+                .context("MCP server stopped unexpectedly")?;
+        }
+    }
     Ok(())
 }
 
