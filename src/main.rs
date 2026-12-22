@@ -1796,7 +1796,7 @@ mod tests {
             assert_eq!(code, expected, "command: {command}");
             if command == "echo commented # trailing comment" {
                 assert_eq!(output.trim(), "commented");
-            } else if command == "echo commented # trailing comment" {
+            } else if command == ": # no output" {
                 assert_eq!(output.trim(), "");
             }
         }
