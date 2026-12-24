@@ -27,7 +27,7 @@ use serde::{Deserialize, Serialize};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
     sync::{Mutex, RwLock, mpsc, oneshot},
-    time::{sleep, timeout},
+    time::{sleep, timeout, timeout_at},
 };
 use uuid::Uuid;
 
@@ -38,6 +38,8 @@ mod support;
 
 const MAX_OUTPUT_BYTES: usize = 64 * 1024;
 const MAX_BUFFER_BYTES: usize = MAX_OUTPUT_BYTES * 2;
+const COMMAND_TIMED_OUT: &str =
+    "command timed out; SSH session closed to prevent late output mixing with the next command";
 const READY_PREFIX: &str = "__LITE_SSH_READY_";
 const COMMAND_PREFIX: &str = "__LITE_SSH_CMD_";
 const DEFAULT_COMMAND_TIMEOUT_SECS: u64 = 30;
@@ -513,7 +515,6 @@ impl SshServer {
                     &username,
                     server.port,
                     &server.authentication,
-                    self.connect_timeout_secs,
                     known_hosts_path(),
                 ),
             )
@@ -581,7 +582,7 @@ impl SshServer {
             validate_host(&destination).map_err(|e| McpError::invalid_params(e, None))?;
             let known_hosts_path = known_hosts_path();
             let observed = Arc::new(Mutex::new(None));
-            let config = client_config(self.connect_timeout_secs);
+            let config = client_config();
             let handle = timeout(
                 Duration::from_secs(self.connect_timeout_secs),
                 client::connect(
@@ -759,9 +760,13 @@ impl SshServer {
     }
 }
 
-fn client_config(connect_timeout_secs: u64) -> Arc<client::Config> {
+/// A quiet command or an idle session must not drop the connection, so there is no inactivity
+/// limit; keepalives detect a connection that is really gone.
+fn client_config() -> Arc<client::Config> {
     let mut config = client::Config::default();
-    config.inactivity_timeout = Some(Duration::from_secs(connect_timeout_secs * 3));
+    config.inactivity_timeout = None;
+    config.keepalive_interval = Some(Duration::from_secs(15));
+    config.keepalive_max = 3;
     Arc::new(config)
 }
 
@@ -770,7 +775,6 @@ async fn connect_server(
     username: &str,
     port: u16,
     authentication: &Authentication,
-    connect_timeout_secs: u64,
     known_hosts_path: PathBuf,
 ) -> std::result::Result<
     (
@@ -785,7 +789,7 @@ async fn connect_server(
             known_hosts_path.display()
         ));
     }
-    let config = client_config(connect_timeout_secs);
+    let config = client_config();
     let handler = HostKeyChecker {
         host: host.to_owned(),
         port,
@@ -869,9 +873,14 @@ async fn start_shell(
     .await
     .map_err(|e| format!("could not initialize remote shell: {e}"))?;
     let ready = format!("{READY_PREFIX}{id}__");
-    read_until_marker(channel, ready.as_bytes(), false, wait)
-        .await
-        .map(|_| ())
+    read_until_marker(
+        channel,
+        ready.as_bytes(),
+        false,
+        tokio::time::Instant::now() + wait,
+    )
+    .await
+    .map(|_| ())
 }
 
 async fn run_session<H: Handler<Error = russh::Error>>(
@@ -914,22 +923,19 @@ async fn run_commands(
                     // framing line that follows it.
                     format!("{{ {command}\n}} </dev/null\n{}\n", end_marker_command(&id))
                 };
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
                 let result = async {
-                    channel
-                        .write_all(command_input.as_bytes())
-                        .await
-                        .map_err(|e| format!("failed to send command: {e}"))?;
-                    channel
-                        .flush()
-                        .await
-                        .map_err(|e| format!("failed to flush command: {e}"))?;
-                    let (output, exit_code) = read_until_marker(
-                        &mut channel,
-                        marker.as_bytes(),
-                        true,
-                        Duration::from_secs(timeout_secs),
-                    )
-                    .await?;
+                    // The write is bounded by the command timeout too: a stalled connection
+                    // must not hang the session.
+                    timeout_at(deadline, async {
+                        channel.write_all(command_input.as_bytes()).await?;
+                        channel.flush().await
+                    })
+                    .await
+                    .map_err(|_| COMMAND_TIMED_OUT.to_owned())?
+                    .map_err(|e| format!("failed to send command: {e}"))?;
+                    let (output, exit_code) =
+                        read_until_marker(&mut channel, marker.as_bytes(), true, deadline).await?;
                     Ok((
                         strip_terminal_controls(&String::from_utf8_lossy(&output)),
                         exit_code.unwrap_or(-1),
@@ -1057,11 +1063,8 @@ async fn read_until_marker<R: AsyncRead + Unpin>(
     reader: &mut R,
     marker: &[u8],
     with_status: bool,
-    wait: Duration,
+    deadline: tokio::time::Instant,
 ) -> std::result::Result<(Vec<u8>, Option<i32>), String> {
-    const TIMED_OUT: &str =
-        "command timed out; SSH session closed to prevent late output mixing with the next command";
-    let deadline = tokio::time::Instant::now() + wait;
     let mut collected = Vec::new();
     let mut chunk = [0_u8; 4096];
     loop {
@@ -1071,13 +1074,9 @@ async fn read_until_marker<R: AsyncRead + Unpin>(
             collected.truncate(start);
             return Ok((collected, status));
         }
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if remaining.is_zero() {
-            return Err(TIMED_OUT.into());
-        }
-        let read = timeout(remaining, reader.read(&mut chunk))
+        let read = timeout_at(deadline, reader.read(&mut chunk))
             .await
-            .map_err(|_| TIMED_OUT.to_owned())?
+            .map_err(|_| COMMAND_TIMED_OUT.to_owned())?
             .map_err(|e| format!("failed to read SSH channel: {e}"))?;
         if read == 0 {
             return Err("remote shell closed the SSH channel".into());
@@ -1948,7 +1947,6 @@ mod tests {
             &Authentication::Password {
                 password: "x".into(),
             },
-            5,
             server.home.join(".ssh/known_hosts"),
         )
         .await
@@ -2047,5 +2045,25 @@ mod tests {
                 assert_eq!(code, 0, "{shell:?}");
             }
         }
+    }
+
+    #[test]
+    fn connection_has_keepalive_and_no_inactivity_limit() {
+        let config = client_config();
+        assert_eq!(config.inactivity_timeout, None);
+        assert_eq!(config.keepalive_interval, Some(Duration::from_secs(15)));
+        assert_eq!(config.keepalive_max, 3);
+    }
+
+    #[tokio::test]
+    async fn a_stalled_write_is_bounded_by_the_command_timeout() {
+        // Nobody reads the other end and the pipe holds 8 bytes, so the write cannot finish.
+        let (stalled, _peer) = tokio::io::duplex(8);
+        let (tx, rx) = mpsc::unbounded_channel();
+        tokio::spawn(run_commands(stalled, rx));
+        let started = std::time::Instant::now();
+        let error = run_one(&tx, "echo hello", 1, false).await.unwrap_err();
+        assert!(error.contains("timed out"), "unexpected error: {error}");
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 }
