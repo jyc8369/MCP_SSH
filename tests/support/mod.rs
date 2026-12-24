@@ -159,7 +159,11 @@ impl FakeSsh {
 
     /// Records only the ECDSA host key; the server must have been started with one.
     pub fn trust_ecdsa_host_key(&self) {
-        self.trust(self.ecdsa_host_key.as_ref().expect("server has no ECDSA host key"));
+        self.trust(
+            self.ecdsa_host_key
+                .as_ref()
+                .expect("server has no ECDSA host key"),
+        );
     }
 
     fn trust(&self, key: &PublicKey) {

@@ -2,14 +2,32 @@
 //! host registry. No SSH connection is ever opened; the only socket is 127.0.0.1.
 
 use serde_json::{Value, json};
-use std::{fs, io::Write, net::TcpListener, path::{Path, PathBuf}, process::{Command, Stdio}, time::Duration};
+use std::{
+    fs,
+    io::Write,
+    net::TcpListener,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    time::Duration,
+};
 
 const BIN: &str = env!("CARGO_BIN_EXE_ssh-mcp");
-const TOOLS: [&str; 6] = ["close_session", "debug", "list_servers", "open_session", "send_command", "trust_host_key"];
+const TOOLS: [&str; 6] = [
+    "close_session",
+    "debug",
+    "list_servers",
+    "open_session",
+    "send_command",
+    "trust_host_key",
+];
 
 /// A scratch directory that is removed when it goes out of scope.
 struct Scratch(PathBuf);
-impl Drop for Scratch { fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); } }
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
 
 fn scratch(name: &str) -> Scratch {
     let dir = std::env::temp_dir().join(format!("ssh-mcp-it-{}-{name}", std::process::id()));
@@ -40,8 +58,17 @@ fn free_addr() -> String {
     addr
 }
 
-struct Server { child: std::process::Child, addr: String, dir: Scratch }
-impl Drop for Server { fn drop(&mut self) { let _ = self.child.kill(); let _ = self.child.wait(); } }
+struct Server {
+    child: std::process::Child,
+    addr: String,
+    dir: Scratch,
+}
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
 
 async fn start_server(name: &str) -> Server {
     let dir = scratch(name);
@@ -50,12 +77,22 @@ async fn start_server(name: &str) -> Server {
     let child = Command::new(BIN)
         .args(["--http", &addr])
         .env("SSH_SETTINGS_FILE", &settings)
-        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped())
-        .spawn().unwrap();
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
     let server = Server { child, addr, dir };
     let client = reqwest::Client::new();
     for _ in 0..100 {
-        if client.get(format!("http://{}/healthz", server.addr)).send().await.is_ok() { return server; }
+        if client
+            .get(format!("http://{}/healthz", server.addr))
+            .send()
+            .await
+            .is_ok()
+        {
+            return server;
+        }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     panic!("server did not start");
@@ -65,17 +102,28 @@ async fn start_server(name: &str) -> Server {
 fn rpc_body(text: &str) -> Value {
     for line in text.lines() {
         if let Some(data) = line.strip_prefix("data:")
-            && let Ok(v) = serde_json::from_str::<Value>(data.trim()) { return v; }
+            && let Ok(v) = serde_json::from_str::<Value>(data.trim())
+        {
+            return v;
+        }
     }
     serde_json::from_str(text).unwrap_or_else(|_| panic!("no JSON-RPC message in body: {text}"))
 }
 
-fn post(client: &reqwest::Client, addr: &str, session: Option<&str>, body: &Value) -> reqwest::RequestBuilder {
-    let mut req = client.post(format!("http://{addr}/mcp"))
+fn post(
+    client: &reqwest::Client,
+    addr: &str,
+    session: Option<&str>,
+    body: &Value,
+) -> reqwest::RequestBuilder {
+    let mut req = client
+        .post(format!("http://{addr}/mcp"))
         .header("Accept", "application/json, text/event-stream")
         .header("MCP-Protocol-Version", "2025-06-18")
         .json(body);
-    if let Some(s) = session { req = req.header("mcp-session-id", s); }
+    if let Some(s) = session {
+        req = req.header("mcp-session-id", s);
+    }
     req
 }
 
@@ -87,37 +135,87 @@ fn init_body() -> Value {
 async fn open_mcp_session(client: &reqwest::Client, addr: &str) -> String {
     let resp = post(client, addr, None, &init_body()).send().await.unwrap();
     assert_eq!(resp.status(), 200);
-    let session = resp.headers().get("mcp-session-id").expect("session id header").to_str().unwrap().to_owned();
+    let session = resp
+        .headers()
+        .get("mcp-session-id")
+        .expect("session id header")
+        .to_str()
+        .unwrap()
+        .to_owned();
     let init = rpc_body(&resp.text().await.unwrap());
-    assert_eq!(init["result"]["serverInfo"]["name"], "ssh-mcp", "initialize result: {init}");
-    assert_eq!(init["result"]["serverInfo"]["version"], env!("CARGO_PKG_VERSION"), "initialize result: {init}");
-    let note = post(client, addr, Some(&session), &json!({"jsonrpc":"2.0","method":"notifications/initialized"})).send().await.unwrap();
-    assert!(note.status().is_success(), "initialized notification: {}", note.status());
+    assert_eq!(
+        init["result"]["serverInfo"]["name"], "ssh-mcp",
+        "initialize result: {init}"
+    );
+    assert_eq!(
+        init["result"]["serverInfo"]["version"],
+        env!("CARGO_PKG_VERSION"),
+        "initialize result: {init}"
+    );
+    let note = post(
+        client,
+        addr,
+        Some(&session),
+        &json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+    )
+    .send()
+    .await
+    .unwrap();
+    assert!(
+        note.status().is_success(),
+        "initialized notification: {}",
+        note.status()
+    );
     session
 }
 
 /// Calls one tool in an existing MCP session and returns the JSON-RPC message.
-async fn call_tool(client: &reqwest::Client, addr: &str, session: &str, id: u64, name: &str, arguments: Value) -> Value {
+async fn call_tool(
+    client: &reqwest::Client,
+    addr: &str,
+    session: &str,
+    id: u64,
+    name: &str,
+    arguments: Value,
+) -> Value {
     let body = json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":arguments}});
-    let resp = post(client, addr, Some(session), &body).send().await.unwrap();
+    let resp = post(client, addr, Some(session), &body)
+        .send()
+        .await
+        .unwrap();
     assert_eq!(resp.status(), 200);
     rpc_body(&resp.text().await.unwrap())
 }
 
 /// Text of a successful tool result.
 fn result_text(msg: &Value) -> String {
-    msg["result"]["content"][0]["text"].as_str().unwrap_or_else(|| panic!("no text result: {msg}")).to_owned()
+    msg["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no text result: {msg}"))
+        .to_owned()
 }
 
 /// Runs initialize, notifications/initialized, and tools/list; returns (session id, tool names).
 async fn handshake(addr: &str) -> (String, Vec<String>) {
     let client = reqwest::Client::new();
     let session = open_mcp_session(&client, addr).await;
-    let list = post(&client, addr, Some(&session), &json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}})).send().await.unwrap();
+    let list = post(
+        &client,
+        addr,
+        Some(&session),
+        &json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}),
+    )
+    .send()
+    .await
+    .unwrap();
     assert_eq!(list.status(), 200);
     let msg = rpc_body(&list.text().await.unwrap());
-    let mut names: Vec<String> = msg["result"]["tools"].as_array().expect("tools array").iter()
-        .map(|t| t["name"].as_str().unwrap().to_owned()).collect();
+    let mut names: Vec<String> = msg["result"]["tools"]
+        .as_array()
+        .expect("tools array")
+        .iter()
+        .map(|t| t["name"].as_str().unwrap().to_owned())
+        .collect();
     names.sort();
     (session, names)
 }
@@ -138,32 +236,88 @@ async fn sessions_and_debug_record_are_shared_across_clients() {
 
     // list_servers works in both MCP sessions and reports the registry.
     for (session, id) in [(&a, 10), (&b, 11)] {
-        let msg = call_tool(&client, &server.addr, session, id, "list_servers", json!({})).await;
+        let msg = call_tool(
+            &client,
+            &server.addr,
+            session,
+            id,
+            "list_servers",
+            json!({}),
+        )
+        .await;
         assert!(msg["error"].is_null(), "list_servers failed: {msg}");
         assert!(result_text(&msg).contains("alpha"), "list_servers: {msg}");
-        assert!(result_text(&msg).contains("active sessions: 0"), "list_servers: {msg}");
+        assert!(
+            result_text(&msg).contains("active sessions: 0"),
+            "list_servers: {msg}"
+        );
     }
 
     // Before any failure, B's debug reports no record.
     let b_before = result_text(&call_tool(&client, &server.addr, &b, 12, "debug", json!({})).await);
-    assert!(b_before.contains("No SSH MCP failures"), "B debug before failure: {b_before}");
+    assert!(
+        b_before.contains("No SSH MCP failures"),
+        "B debug before failure: {b_before}"
+    );
 
     // A fails to open a session on a host that is not registered. The failure is recorded
     // in the store shared by the whole process, so B's debug must show it.
-    let failed = call_tool(&client, &server.addr, &a, 13, "open_session", json!({"server":"ghost"})).await;
-    assert!(!failed["error"].is_null(), "open_session on unknown host should fail: {failed}");
+    let failed = call_tool(
+        &client,
+        &server.addr,
+        &a,
+        13,
+        "open_session",
+        json!({"server":"ghost"}),
+    )
+    .await;
+    assert!(
+        !failed["error"].is_null(),
+        "open_session on unknown host should fail: {failed}"
+    );
     let a_debug = result_text(&call_tool(&client, &server.addr, &a, 14, "debug", json!({})).await);
-    assert!(a_debug.contains("open_session") && a_debug.contains("ghost"), "A debug: {a_debug}");
+    assert!(
+        a_debug.contains("open_session") && a_debug.contains("ghost"),
+        "A debug: {a_debug}"
+    );
     let b_debug = result_text(&call_tool(&client, &server.addr, &b, 15, "debug", json!({})).await);
-    assert!(b_debug.contains("open_session") && b_debug.contains("ghost"), "B debug did not see A's failure: {b_debug}");
+    assert!(
+        b_debug.contains("open_session") && b_debug.contains("ghost"),
+        "B debug did not see A's failure: {b_debug}"
+    );
 
     // Unknown session ids are still rejected from any client, and list_servers still works.
-    let bogus = call_tool(&client, &server.addr, &b, 16, "send_command", json!({"session_id":"00000000-0000-0000-0000-000000000000","command":"true"})).await;
-    assert!(!bogus["error"].is_null(), "unknown session_id should be rejected: {bogus}");
-    let close = call_tool(&client, &server.addr, &b, 17, "close_session", json!({"session_id":"00000000-0000-0000-0000-000000000000"})).await;
-    assert!(!close["error"].is_null() || close["result"]["isError"] == json!(true), "close_session of unknown id: {close}");
+    let bogus = call_tool(
+        &client,
+        &server.addr,
+        &b,
+        16,
+        "send_command",
+        json!({"session_id":"00000000-0000-0000-0000-000000000000","command":"true"}),
+    )
+    .await;
+    assert!(
+        !bogus["error"].is_null(),
+        "unknown session_id should be rejected: {bogus}"
+    );
+    let close = call_tool(
+        &client,
+        &server.addr,
+        &b,
+        17,
+        "close_session",
+        json!({"session_id":"00000000-0000-0000-0000-000000000000"}),
+    )
+    .await;
+    assert!(
+        !close["error"].is_null() || close["result"]["isError"] == json!(true),
+        "close_session of unknown id: {close}"
+    );
     let list = call_tool(&client, &server.addr, &a, 18, "list_servers", json!({})).await;
-    assert!(result_text(&list).contains("alpha"), "list_servers after failures: {list}");
+    assert!(
+        result_text(&list).contains("alpha"),
+        "list_servers after failures: {list}"
+    );
 }
 
 #[tokio::test]
@@ -184,14 +338,24 @@ async fn each_client_gets_its_own_session() {
 #[tokio::test]
 async fn healthz_is_ok() {
     let server = start_server("healthz").await;
-    let resp = reqwest::get(format!("http://{}/healthz", server.addr)).await.unwrap();
+    let resp = reqwest::get(format!("http://{}/healthz", server.addr))
+        .await
+        .unwrap();
     assert_eq!(resp.status(), 200);
     assert_eq!(resp.text().await.unwrap(), "ok");
 }
 
 #[test]
 fn token_file_option_is_unknown_argument() {
-    let out = Command::new(BIN).args(["--http", &free_addr(), "--token-file", "/nonexistent/tokens"]).output().unwrap();
+    let out = Command::new(BIN)
+        .args([
+            "--http",
+            &free_addr(),
+            "--token-file",
+            "/nonexistent/tokens",
+        ])
+        .output()
+        .unwrap();
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("unknown argument --token-file"));
 }
@@ -201,7 +365,12 @@ fn help_describes_both_modes() {
     let out = Command::new(BIN).arg("--help").output().unwrap();
     assert!(out.status.success());
     let text = String::from_utf8_lossy(&out.stdout);
-    assert!(text.contains("--http") && text.contains("/mcp") && text.contains("stdio") && !text.contains("--token-file"));
+    assert!(
+        text.contains("--http")
+            && text.contains("/mcp")
+            && text.contains("stdio")
+            && !text.contains("--token-file")
+    );
 }
 
 #[test]
@@ -210,19 +379,35 @@ fn stdio_mode_lists_same_tools() {
     let settings = settings_file(&dir.0);
     let mut child = Command::new(BIN)
         .env("SSH_SETTINGS_FILE", &settings)
-        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null())
-        .spawn().unwrap();
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
     {
         let stdin = child.stdin.as_mut().unwrap();
-        for msg in [init_body(), json!({"jsonrpc":"2.0","method":"notifications/initialized"}), json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}})] {
+        for msg in [
+            init_body(),
+            json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}),
+        ] {
             writeln!(stdin, "{msg}").unwrap();
         }
     }
     drop(child.stdin.take());
     let out = child.wait_with_output().unwrap();
     let text = String::from_utf8_lossy(&out.stdout);
-    let list = text.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()).find(|v| v["id"] == 2).expect("tools/list response");
-    let mut names: Vec<String> = list["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_owned()).collect();
+    let list = text
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .find(|v| v["id"] == 2)
+        .expect("tools/list response");
+    let mut names: Vec<String> = list["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap().to_owned())
+        .collect();
     names.sort();
     assert_eq!(names, expected_tools());
 }
@@ -236,10 +421,32 @@ async fn new_client_can_connect_while_the_host_file_is_invalid() {
 
     fs::write(&hosts, "{").unwrap();
     let session = open_mcp_session(&client, &server.addr).await;
-    let broken = call_tool(&client, &server.addr, &session, 20, "list_servers", json!({})).await;
-    assert!(!broken["error"].is_null(), "list_servers should report the invalid file: {broken}");
+    let broken = call_tool(
+        &client,
+        &server.addr,
+        &session,
+        20,
+        "list_servers",
+        json!({}),
+    )
+    .await;
+    assert!(
+        !broken["error"].is_null(),
+        "list_servers should report the invalid file: {broken}"
+    );
 
     fs::write(&hosts, valid).unwrap();
-    let fixed = call_tool(&client, &server.addr, &session, 21, "list_servers", json!({})).await;
-    assert!(result_text(&fixed).contains("alpha"), "list_servers after the fix: {fixed}");
+    let fixed = call_tool(
+        &client,
+        &server.addr,
+        &session,
+        21,
+        "list_servers",
+        json!({}),
+    )
+    .await;
+    assert!(
+        result_text(&fixed).contains("alpha"),
+        "list_servers after the fix: {fixed}"
+    );
 }

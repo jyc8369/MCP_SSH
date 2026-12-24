@@ -267,9 +267,11 @@ fn trust_host_key_in(
             return Err("known_hosts has a different key for this host; refusing".into());
         }
         HostKeyStatus::Unreadable => {
-            return Err("known_hosts cannot be read or has an invalid entry for this host; \
+            return Err(
+                "known_hosts cannot be read or has an invalid entry for this host; \
                         fix or remove that entry first"
-                .into());
+                    .into(),
+            );
         }
         HostKeyStatus::Unknown => {}
     }
@@ -749,7 +751,13 @@ impl SshServer {
             *handle.last_used.lock().await = tokio::time::Instant::now();
             let running = RunningCommand::start(&handle.running);
             let result = if input.isolated {
-                run_isolated(&handle.ssh, command, timeout_secs, handle.cancel.subscribe()).await
+                run_isolated(
+                    &handle.ssh,
+                    command,
+                    timeout_secs,
+                    handle.cancel.subscribe(),
+                )
+                .await
             } else {
                 let (reply, response) = oneshot::channel();
                 match handle.command_tx.send(SessionCommand::Run {
@@ -832,10 +840,7 @@ impl SshServer {
             sessions.remove(id);
         }
         sessions.get(id).cloned().ok_or_else(|| {
-            McpError::invalid_params(
-                "unknown or expired session_id; open a session first",
-                None,
-            )
+            McpError::invalid_params("unknown or expired session_id; open a session first", None)
         })
     }
 }
@@ -1717,7 +1722,10 @@ fn skip_escape_sequence(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
             }
         }
         Some('\u{20}'..='\u{2f}') => {
-            while chars.next_if(|c| ('\u{20}'..='\u{2f}').contains(c)).is_some() {}
+            while chars
+                .next_if(|c| ('\u{20}'..='\u{2f}').contains(c))
+                .is_some()
+            {}
             chars.next();
         }
         _ => {}
@@ -2331,7 +2339,10 @@ mod tests {
         tokio::spawn(run_commands(local_shell(), rx, cancel_rx));
 
         let error = run_one(&tx, "sleep 5", 1).await.unwrap_err();
-        assert!(error.message.contains("timed out"), "unexpected error: {error}");
+        assert!(
+            error.message.contains("timed out"),
+            "unexpected error: {error}"
+        );
         assert!(error.ends_session);
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert!(tx.is_closed(), "loop should have ended after the timeout");
@@ -2343,7 +2354,12 @@ mod tests {
         registry.write(HOST_A);
         let server = server_for(registry.0.clone());
         let (live, _) = open_live(Options::default()).await;
-        server.sessions.0.lock().await.insert("s1".into(), live.session());
+        server
+            .sessions
+            .0
+            .lock()
+            .await
+            .insert("s1".into(), live.session());
 
         let result = server
             .send_command(Parameters(CommandRequest {
@@ -2396,9 +2412,14 @@ mod tests {
         }
 
         async fn isolated(&self, command: &str) -> (String, i32) {
-            run_isolated(&self.session.ssh, command, 20, self.session.cancel.subscribe())
-                .await
-                .unwrap_or_else(|error| panic!("{command}: {error}"))
+            run_isolated(
+                &self.session.ssh,
+                command,
+                20,
+                self.session.cancel.subscribe(),
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{command}: {error}"))
         }
 
         fn session(&self) -> Arc<SessionHandle> {
@@ -2418,9 +2439,18 @@ mod tests {
             scan_marker(b"out\r\n__M_abc__:%s\n' \"$?\"\r\n", marker, true),
             MarkerScan::Absent
         );
-        assert_eq!(scan_marker(b"out\n__M_abc__:1", marker, true), MarkerScan::Pending(4));
-        assert_eq!(scan_marker(b"out\n__M_abc__:", marker, true), MarkerScan::Pending(4));
-        assert_eq!(scan_marker(b"out\n__M_abc__", marker, false), MarkerScan::Pending(4));
+        assert_eq!(
+            scan_marker(b"out\n__M_abc__:1", marker, true),
+            MarkerScan::Pending(4)
+        );
+        assert_eq!(
+            scan_marker(b"out\n__M_abc__:", marker, true),
+            MarkerScan::Pending(4)
+        );
+        assert_eq!(
+            scan_marker(b"out\n__M_abc__", marker, false),
+            MarkerScan::Pending(4)
+        );
         assert_eq!(
             scan_marker(b"out\r\n__M_abc__:17\r\nrest", marker, true),
             MarkerScan::Found {
@@ -2503,7 +2533,10 @@ mod tests {
         tokio::spawn(run_commands(stalled, rx, cancel_rx));
         let started = std::time::Instant::now();
         let error = run_one(&tx, "echo hello", 1).await.unwrap_err();
-        assert!(error.message.contains("timed out"), "unexpected error: {error}");
+        assert!(
+            error.message.contains("timed out"),
+            "unexpected error: {error}"
+        );
         assert!(started.elapsed() < Duration::from_secs(5));
     }
 
@@ -2526,7 +2559,9 @@ mod tests {
         let text = output.into_text();
         let omitted = total - HEAD_BYTES - TAIL_BYTES;
         let notice = format!("\n[... {omitted} bytes omitted ...]\n");
-        let (head, tail) = text.split_once(&notice).expect("notice between head and tail");
+        let (head, tail) = text
+            .split_once(&notice)
+            .expect("notice between head and tail");
         assert_eq!(head.as_bytes(), &data[..HEAD_BYTES]);
         assert_eq!(tail.as_bytes(), &data[total - TAIL_BYTES..]);
     }
@@ -2537,7 +2572,10 @@ mod tests {
         let text = "\u{c4}".repeat(MAX_OUTPUT_BYTES);
         output.push(text.as_bytes());
         let rendered = output.into_text();
-        assert!(!rendered.contains('\u{fffd}'), "replacement character in output");
+        assert!(
+            !rendered.contains('\u{fffd}'),
+            "replacement character in output"
+        );
         assert!(rendered.contains("bytes omitted"));
     }
 
@@ -2548,8 +2586,16 @@ mod tests {
         assert_eq!(code, 0);
         let first = output.lines().next().unwrap();
         assert_eq!(first, "1");
-        assert!(output.contains("bytes omitted"), "no notice in {} bytes", output.len());
-        assert!(output.trim_end().ends_with("60000"), "tail is {:?}", &output[output.len() - 20..]);
+        assert!(
+            output.contains("bytes omitted"),
+            "no notice in {} bytes",
+            output.len()
+        );
+        assert!(
+            output.trim_end().ends_with("60000"),
+            "tail is {:?}",
+            &output[output.len() - 20..]
+        );
         assert!(output.len() < MAX_OUTPUT_BYTES + 100);
     }
 
@@ -2563,12 +2609,22 @@ mod tests {
             .await;
             let tab = live.run("printf '%s\\n' \"a\tb\"").await;
             assert_eq!(tab.1, 0, "{shell:?}");
-            assert!(tab.0.contains("a\tb"), "{shell:?}: tab changed: {:?}", tab.0);
+            assert!(
+                tab.0.contains("a\tb"),
+                "{shell:?}: tab changed: {:?}",
+                tab.0
+            );
             let bang = live.run("echo \"hello!world\"").await;
             assert_eq!(bang.1, 0, "{shell:?}: {:?}", bang.0);
             assert!(bang.0.contains("hello!world"), "{shell:?}: {:?}", bang.0);
-            let quotes = live.run("echo 'it'\\''s' \"q\\\"d\" $((2+3)) '$HOME'").await;
-            assert!(quotes.0.contains("it's q\"d 5 $HOME"), "{shell:?}: {:?}", quotes.0);
+            let quotes = live
+                .run("echo 'it'\\''s' \"q\\\"d\" $((2+3)) '$HOME'")
+                .await;
+            assert!(
+                quotes.0.contains("it's q\"d 5 $HOME"),
+                "{shell:?}: {:?}",
+                quotes.0
+            );
             // set -x must not break the framing of later commands.
             live.run("set -x").await;
             let traced = live.run("echo traced").await;
@@ -2594,15 +2650,24 @@ mod tests {
             let body = "x".repeat(3000);
             let (output, code) = live.run(&format!("printf %s {body}")).await;
             assert_eq!(code, 0, "{shell:?}");
-            assert!(output.contains(&body) && !output.contains(&"x".repeat(3001)), "{shell:?}");
-            let error = run_one(&live.session.command_tx, &format!("printf %s {}", "y".repeat(6000)), 20)
-                .await
-                .unwrap_err();
+            assert!(
+                output.contains(&body) && !output.contains(&"x".repeat(3001)),
+                "{shell:?}"
+            );
+            let error = run_one(
+                &live.session.command_tx,
+                &format!("printf %s {}", "y".repeat(6000)),
+                20,
+            )
+            .await
+            .unwrap_err();
             assert!(error.message.contains("too long"), "{shell:?}: {error}");
             assert!(!error.ends_session);
             // Quoting grows the line, so the limit counts the line as sent.
             let quotes = "'".repeat(1500);
-            let error = run_one(&live.session.command_tx, &format!("echo {quotes}"), 20).await.unwrap_err();
+            let error = run_one(&live.session.command_tx, &format!("echo {quotes}"), 20)
+                .await
+                .unwrap_err();
             assert!(error.message.contains("too long"), "{shell:?}: {error}");
             let (output, _) = live.run("echo fine").await;
             assert!(output.contains("fine"), "{shell:?}");
@@ -2614,7 +2679,10 @@ mod tests {
         let (live, _) = open_live(Options::default()).await;
         let (output, code) = live.isolated("echo hi; echo err >&2; exit 3").await;
         assert_eq!(code, 3);
-        assert!(output.contains("hi") && output.contains("err"), "{output:?}");
+        assert!(
+            output.contains("hi") && output.contains("err"),
+            "{output:?}"
+        );
         let (output, code) = live.run("echo again").await;
         assert_eq!((output.trim(), code), ("again", 0));
     }
@@ -2675,7 +2743,10 @@ mod tests {
             live.isolated("sleep 2; echo b"),
             live.run("sleep 2; echo c"),
         );
-        assert!(started.elapsed() < Duration::from_millis(3500), "ran one after another");
+        assert!(
+            started.elapsed() < Duration::from_millis(3500),
+            "ran one after another"
+        );
         assert!(a.0.contains('a') && b.0.contains('b') && c.0.contains('c'));
     }
 
@@ -2683,9 +2754,14 @@ mod tests {
     async fn isolated_timeout_returns_partial_output_and_keeps_the_session() {
         let (live, _) = open_live(Options::default()).await;
         let base = live.server.live_pids().len();
-        let error = run_isolated(&live.session.ssh, "echo partial-line; exec sleep 30", 2, live.session.cancel.subscribe())
-            .await
-            .unwrap_err();
+        let error = run_isolated(
+            &live.session.ssh,
+            "echo partial-line; exec sleep 30",
+            2,
+            live.session.cancel.subscribe(),
+        )
+        .await
+        .unwrap_err();
         assert!(error.message.contains("timed out"), "{error}");
         assert!(error.message.contains("may still be running"), "{error}");
         assert!(error.partial.contains("partial-line"), "{error}");
@@ -2697,7 +2773,10 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        assert!(live.server.live_pids().len() <= base, "remote process still running");
+        assert!(
+            live.server.live_pids().len() <= base,
+            "remote process still running"
+        );
         // Persistent shell and further isolated commands are unaffected.
         assert_eq!(live.isolated("echo after").await.1, 0);
         assert!(live.run("echo persistent").await.0.contains("persistent"));
@@ -2710,7 +2789,14 @@ mod tests {
             ..Options::default()
         })
         .await;
-        let error = run_isolated(&live.session.ssh, "echo hi", 5, live.session.cancel.subscribe()).await.unwrap_err();
+        let error = run_isolated(
+            &live.session.ssh,
+            "echo hi",
+            5,
+            live.session.cancel.subscribe(),
+        )
+        .await
+        .unwrap_err();
         assert!(error.message.contains("refused another channel"), "{error}");
         assert!(!error.ends_session);
         assert!(live.run("echo hi").await.0.contains("hi"));
@@ -2719,11 +2805,19 @@ mod tests {
     #[test]
     fn terminal_escapes_and_crlf_are_removed() {
         assert_eq!(
-            strip_terminal_controls("\x1b[31mred\x1b[0m\r\nnext\x1b]0;title\x07 \x1b(Bdone\x07\r\n"),
+            strip_terminal_controls(
+                "\x1b[31mred\x1b[0m\r\nnext\x1b]0;title\x07 \x1b(Bdone\x07\r\n"
+            ),
             "red\nnext done\n"
         );
-        assert_eq!(strip_terminal_controls("a\x1b[?2004hb\x1b[1;32;40mc"), "abc");
-        assert_eq!(strip_terminal_controls("tab\there\rlone"), "tab\there\rlone");
+        assert_eq!(
+            strip_terminal_controls("a\x1b[?2004hb\x1b[1;32;40mc"),
+            "abc"
+        );
+        assert_eq!(
+            strip_terminal_controls("tab\there\rlone"),
+            "tab\there\rlone"
+        );
     }
 
     #[tokio::test]
@@ -2759,7 +2853,12 @@ mod tests {
         registry.write(HOST_A);
         let server = server_for(registry.0.clone());
         let (live, _) = open_live(Options::default()).await;
-        server.sessions.0.lock().await.insert("s1".into(), live.session());
+        server
+            .sessions
+            .0
+            .lock()
+            .await
+            .insert("s1".into(), live.session());
         let call = |command: &str| {
             server.send_command(Parameters(CommandRequest {
                 session_id: "s1".into(),
@@ -2782,7 +2881,12 @@ mod tests {
         registry.write(HOST_A);
         let server = server_for(registry.0.clone());
         let (live, _) = open_live(Options::default()).await;
-        server.sessions.0.lock().await.insert("s1".into(), live.session());
+        server
+            .sessions
+            .0
+            .lock()
+            .await
+            .insert("s1".into(), live.session());
         let listing = || async {
             let result = server.list_servers().await.unwrap();
             serde_json::to_string(&result).unwrap()
@@ -2816,7 +2920,12 @@ mod tests {
         let server = server_for(registry.0.clone());
         let (live, _) = open_live(Options::default()).await;
         let home = live.server.home.clone();
-        server.sessions.0.lock().await.insert("s1".into(), live.session());
+        server
+            .sessions
+            .0
+            .lock()
+            .await
+            .insert("s1".into(), live.session());
         let call = |command: &str, isolated: bool| {
             server.send_command(Parameters(CommandRequest {
                 session_id: "s1".into(),
@@ -2826,7 +2935,10 @@ mod tests {
             }))
         };
 
-        let persistent = call("echo started; sleep 3; touch \"$HOME/persistent-done\"", false);
+        let persistent = call(
+            "echo started; sleep 3; touch \"$HOME/persistent-done\"",
+            false,
+        );
         let isolated = call("echo started; sleep 3; touch \"$HOME/isolated-done\"", true);
         let close = async {
             tokio::time::sleep(Duration::from_millis(1000)).await;
@@ -2838,18 +2950,31 @@ mod tests {
                 .await;
             (result, started.elapsed())
         };
-        let (persistent, isolated, (closed, close_took)) = tokio::join!(persistent, isolated, close);
+        let (persistent, isolated, (closed, close_took)) =
+            tokio::join!(persistent, isolated, close);
 
         assert!(closed.is_ok());
-        assert!(close_took < Duration::from_secs(3), "close waited {close_took:?}");
+        assert!(
+            close_took < Duration::from_secs(3),
+            "close waited {close_took:?}"
+        );
         let persistent = persistent.unwrap_err();
         let isolated = isolated.unwrap_err();
         assert!(persistent.message.contains("closed"), "{persistent:?}");
         assert!(isolated.message.contains("closed"), "{isolated:?}");
-        assert!(isolated.message.contains("started"), "partial output missing: {isolated:?}");
+        assert!(
+            isolated.message.contains("started"),
+            "partial output missing: {isolated:?}"
+        );
         tokio::time::sleep(Duration::from_secs(4)).await;
-        assert!(!home.join("persistent-done").exists(), "persistent command kept running");
-        assert!(!home.join("isolated-done").exists(), "isolated command kept running");
+        assert!(
+            !home.join("persistent-done").exists(),
+            "persistent command kept running"
+        );
+        assert!(
+            !home.join("isolated-done").exists(),
+            "isolated command kept running"
+        );
         assert!(server.sessions.0.lock().await.get("s1").is_none());
     }
 
@@ -2859,7 +2984,12 @@ mod tests {
         registry.write(HOST_A);
         let server = server_for(registry.0.clone());
         let (live, _) = open_live(Options::default()).await;
-        server.sessions.0.lock().await.insert("s1".into(), live.session());
+        server
+            .sessions
+            .0
+            .lock()
+            .await
+            .insert("s1".into(), live.session());
         for isolated in [false, true] {
             let result = server
                 .send_command(Parameters(CommandRequest {
@@ -2872,8 +3002,14 @@ mod tests {
             assert!(result.is_ok(), "isolated={isolated}: {result:?}");
             let record = server.last_error.lock().await.clone();
             let record = record.map(|r| r.detail).unwrap_or_default();
-            assert!(record.contains("exit code 3"), "isolated={isolated}: {record}");
-            assert!(!record.contains("COMMAND_TEXT_MARKER"), "isolated={isolated}: {record}");
+            assert!(
+                record.contains("exit code 3"),
+                "isolated={isolated}: {record}"
+            );
+            assert!(
+                !record.contains("COMMAND_TEXT_MARKER"),
+                "isolated={isolated}: {record}"
+            );
         }
     }
 
@@ -2933,7 +3069,12 @@ mod tests {
             }))
             .await;
         assert!(result.is_err());
-        let record = server.last_error.lock().await.clone().expect("failure recorded");
+        let record = server
+            .last_error
+            .lock()
+            .await
+            .clone()
+            .expect("failure recorded");
         assert_eq!(record.operation, "trust_host_key");
         assert!(record.detail.contains("reload"), "{}", record.detail);
     }
@@ -2987,7 +3128,9 @@ mod tests {
         })
         .await;
         server.trust_ecdsa_host_key();
-        connect_to(&server).await.expect("the recorded ECDSA key is the one offered");
+        connect_to(&server)
+            .await
+            .expect("the recorded ECDSA key is the one offered");
     }
 
     #[tokio::test]
@@ -2995,7 +3138,11 @@ mod tests {
         let server = FakeSsh::start(Options::default()).await;
         fs::write(
             server.home.join(".ssh/known_hosts"),
-            format!("[{}]:{} ssh-ed25519 not-base64!!\n", server.addr.ip(), server.addr.port()),
+            format!(
+                "[{}]:{} ssh-ed25519 not-base64!!\n",
+                server.addr.ip(),
+                server.addr.port()
+            ),
         )
         .unwrap();
         let error = connect_to(&server).await.unwrap_err();
@@ -3022,8 +3169,8 @@ mod tests {
         let key =
             fixture_key("AAAAC3NzaC1lZDI1NTE5AAAAIJdD7y3aLq454yWBdwLWbieU1ebz9/cu7/QEXn9OIeZJ");
         let fingerprint = key.fingerprint(russh::keys::HashAlg::Sha256).to_string();
-        let error =
-            trust_host_key_in(&known_hosts.0, "server.example", 22, &key, &fingerprint).unwrap_err();
+        let error = trust_host_key_in(&known_hosts.0, "server.example", 22, &key, &fingerprint)
+            .unwrap_err();
         assert!(error.contains("cannot be read"), "{error}");
     }
 
@@ -3039,7 +3186,10 @@ mod tests {
 
         let running = RunningCommand::start(&session.running);
         reap_expired(&store, 10).await;
-        assert!(store.0.lock().await.get("s1").is_some(), "reaped during a command");
+        assert!(
+            store.0.lock().await.get("s1").is_some(),
+            "reaped during a command"
+        );
 
         drop(running);
         reap_expired(&store, 10).await;
@@ -3073,9 +3223,10 @@ mod tests {
         let started = std::time::Instant::now();
         let (_never_cancelled, cancel) = watch::channel(false);
         let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
-        let (output, status) = read_until_marker(&mut reader, marker.as_bytes(), true, deadline, cancel)
-            .await
-            .unwrap();
+        let (output, status) =
+            read_until_marker(&mut reader, marker.as_bytes(), true, deadline, cancel)
+                .await
+                .unwrap();
         sender.await.unwrap();
         assert_eq!(status, Some(0));
         assert!(output.into_text().contains("bytes omitted"));
