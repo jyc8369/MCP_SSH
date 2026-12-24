@@ -1,5 +1,9 @@
-//! Integration tests: run the real binary over HTTP and stdio with fake settings and an empty
-//! host registry. No SSH connection is ever opened; the only socket is 127.0.0.1.
+//! Integration tests: run the real binary over HTTP and stdio with fake settings. The tests of
+//! the first kind never open an SSH connection. The end-to-end tests at the bottom connect the
+//! binary to the in-process SSH server of `support`, which runs real shells; the only sockets are
+//! on 127.0.0.1.
+
+mod support;
 
 use serde_json::{Value, json};
 use std::{
@@ -38,9 +42,9 @@ fn scratch(name: &str) -> Scratch {
 
 /// Fake settings pointing at one fake host in the scratch directory. The host is only listed,
 /// never contacted: open_session on an unregistered name fails before any connection.
-fn settings_file(dir: &Path) -> PathBuf {
+fn settings_file(dir: &Path, hosts_json: &str) -> PathBuf {
     let hosts = dir.join("hosts.json");
-    fs::write(&hosts, r#"[{"name":"alpha","destination":"ops@alpha.invalid","authentication":{"type":"password","password":"not-a-real-secret"}}]"#).unwrap();
+    fs::write(&hosts, hosts_json).unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -70,13 +74,26 @@ impl Drop for Server {
     }
 }
 
+const FAKE_HOST: &str = r#"[{"name":"alpha","destination":"ops@alpha.invalid","authentication":{"type":"password","password":"not-a-real-secret"}}]"#;
+
 async fn start_server(name: &str) -> Server {
+    start_server_with(name, FAKE_HOST, None).await
+}
+
+/// Starts the binary with the given registry. `home` becomes its HOME, where it looks for
+/// `.ssh/known_hosts`.
+async fn start_server_with(name: &str, hosts_json: &str, home: Option<&Path>) -> Server {
     let dir = scratch(name);
-    let settings = settings_file(&dir.0);
+    let settings = settings_file(&dir.0, hosts_json);
     let addr = free_addr();
-    let child = Command::new(BIN)
+    let mut command = Command::new(BIN);
+    command
         .args(["--http", &addr])
-        .env("SSH_SETTINGS_FILE", &settings)
+        .env("SSH_SETTINGS_FILE", &settings);
+    if let Some(home) = home {
+        command.env("HOME", home);
+    }
+    let child = command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -376,7 +393,7 @@ fn help_describes_both_modes() {
 #[test]
 fn stdio_mode_lists_same_tools() {
     let dir = scratch("stdio");
-    let settings = settings_file(&dir.0);
+    let settings = settings_file(&dir.0, FAKE_HOST);
     let mut child = Command::new(BIN)
         .env("SSH_SETTINGS_FILE", &settings)
         .stdin(Stdio::piped())
@@ -449,4 +466,239 @@ async fn new_client_can_connect_while_the_host_file_is_invalid() {
         result_text(&fixed).contains("alpha"),
         "list_servers after the fix: {fixed}"
     );
+}
+
+// End to end: the real binary over HTTP against the in-process SSH server.
+
+use support::{FakeSsh, Options, Shell};
+
+struct E2e {
+    server: Server,
+    fake: FakeSsh,
+    client: reqwest::Client,
+    mcp: String,
+    next_id: std::sync::atomic::AtomicU64,
+}
+
+async fn start_e2e(name: &str, options: Options) -> E2e {
+    let fake = FakeSsh::start(options).await;
+    fake.trust_host_key();
+    let hosts = format!(
+        r#"[{{"name":"fake","destination":"tester@127.0.0.1","port":{},"authentication":{{"type":"password","password":"not-a-real-secret"}}}}]"#,
+        fake.addr.port()
+    );
+    let server = start_server_with(name, &hosts, Some(&fake.home)).await;
+    let client = reqwest::Client::new();
+    let mcp = open_mcp_session(&client, &server.addr).await;
+    E2e {
+        server,
+        fake,
+        client,
+        mcp,
+        next_id: std::sync::atomic::AtomicU64::new(1000),
+    }
+}
+
+impl E2e {
+    async fn call(&self, tool: &str, arguments: Value) -> Value {
+        // Concurrent requests of one MCP session need distinct JSON-RPC ids.
+        let id = self
+            .next_id
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        call_tool(
+            &self.client,
+            &self.server.addr,
+            &self.mcp,
+            id,
+            tool,
+            arguments,
+        )
+        .await
+    }
+
+    /// Opens an SSH session on the fake server and returns its session_id.
+    async fn open(&self) -> String {
+        let msg = self.call("open_session", json!({"server":"fake"})).await;
+        let text = result_text(&msg);
+        text.lines()
+            .find_map(|line| line.strip_prefix("session_id: "))
+            .unwrap_or_else(|| panic!("no session_id in {text}"))
+            .to_owned()
+    }
+
+    /// Runs a command; returns the exit code and the output, or the error text.
+    async fn run(
+        &self,
+        session: &str,
+        command: &str,
+        isolated: bool,
+        timeout_secs: u64,
+    ) -> Result<(i32, String), String> {
+        let msg = self
+            .call(
+                "send_command",
+                json!({"session_id":session,"command":command,"isolated":isolated,"timeout_secs":timeout_secs}),
+            )
+            .await;
+        if let Some(error) = msg["error"]["message"].as_str() {
+            return Err(error.to_owned());
+        }
+        let text = result_text(&msg);
+        let (head, output) = text.split_once('\n').unwrap_or((&text, ""));
+        let code = head.strip_prefix("exit_code: ").unwrap().parse().unwrap();
+        Ok((code, output.to_owned()))
+    }
+}
+
+#[tokio::test]
+async fn e2e_first_command_right_after_open_on_a_slow_profile() {
+    for shell in [Shell::Bash, Shell::Dash] {
+        let e2e = start_e2e(
+            "e2e-slow",
+            Options {
+                shell,
+                profile: "sleep 3".into(),
+                ..Options::default()
+            },
+        )
+        .await;
+        let started = std::time::Instant::now();
+        let session = e2e.open().await;
+        assert!(started.elapsed() >= Duration::from_secs(3), "{shell:?}");
+        let (code, output) = e2e.run(&session, "echo hello", false, 10).await.unwrap();
+        assert_eq!((code, output.as_str()), (0, "hello\n"), "{shell:?}");
+    }
+}
+
+#[tokio::test]
+async fn e2e_one_megabyte_of_output_keeps_head_and_tail() {
+    let e2e = start_e2e("e2e-big", Options::default()).await;
+    let session = e2e.open().await;
+    let (code, output) = e2e.run(&session, "seq 1 200000", false, 60).await.unwrap();
+    assert_eq!(code, 0);
+    assert!(output.starts_with("1\n2\n"), "head missing");
+    assert!(output.ends_with("199999\n200000\n"), "tail missing");
+    assert!(output.contains("bytes omitted"), "no notice");
+    assert!(output.len() < 70_000, "{} bytes", output.len());
+    let (_, isolated) = e2e.run(&session, "seq 1 200000", true, 60).await.unwrap();
+    assert!(isolated.starts_with("1\n2\n") && isolated.ends_with("200000\n"));
+    assert!(isolated.contains("bytes omitted"));
+}
+
+#[tokio::test]
+async fn e2e_quotes_tabs_bangs_and_trace_mode() {
+    let e2e = start_e2e("e2e-quotes", Options::default()).await;
+    let session = e2e.open().await;
+    for (command, expected) in [
+        (r#"echo "hello!world""#, "hello!world\n"),
+        ("printf '%s\\n' \"a\tb\"", "a\tb\n"),
+        (r#"echo 'it'\''s' "q\"d" $((2+3))"#, "it's q\"d 5\n"),
+        (
+            "echo $HOME | tr -d '\\n' | wc -c | tr -d ' '",
+            &format!("{}\n", e2e.fake.home.display().to_string().len()),
+        ),
+    ] {
+        for isolated in [false, true] {
+            let (code, output) = e2e.run(&session, command, isolated, 10).await.unwrap();
+            assert_eq!(
+                (code, output.as_str()),
+                (0, expected),
+                "{command} isolated={isolated}"
+            );
+        }
+    }
+    e2e.run(&session, "set -x", false, 10).await.unwrap();
+    let (code, output) = e2e.run(&session, "echo traced", false, 10).await.unwrap();
+    assert_eq!(code, 0);
+    assert!(output.contains("traced"), "{output:?}");
+    e2e.run(&session, "set +x", false, 10).await.unwrap();
+    let (code, output) = e2e.run(&session, "echo after", false, 10).await.unwrap();
+    assert_eq!((code, output.as_str()), (0, "after\n"));
+}
+
+#[tokio::test]
+async fn e2e_isolated_commands_run_in_parallel() {
+    let e2e = start_e2e("e2e-parallel", Options::default()).await;
+    let session = e2e.open().await;
+    let started = std::time::Instant::now();
+    let runs = [
+        e2e.run(&session, "sleep 2; echo one", true, 20),
+        e2e.run(&session, "sleep 2; echo two", true, 20),
+        e2e.run(&session, "sleep 2; echo three", true, 20),
+        e2e.run(&session, "sleep 2; echo persistent", false, 20),
+    ];
+    let results = futures_join_all(runs).await;
+    assert!(
+        started.elapsed() < Duration::from_millis(3800),
+        "{:?}",
+        started.elapsed()
+    );
+    for (result, word) in results
+        .into_iter()
+        .zip(["one", "two", "three", "persistent"])
+    {
+        assert_eq!(result.unwrap(), (0, format!("{word}\n")));
+    }
+}
+
+/// Polls the futures together without an extra crate.
+async fn futures_join_all<F: std::future::Future>(futures: [F; 4]) -> Vec<F::Output> {
+    let [a, b, c, d] = futures;
+    let (a, b, c, d) = tokio::join!(a, b, c, d);
+    vec![a, b, c, d]
+}
+
+#[tokio::test]
+async fn e2e_close_session_during_a_running_command() {
+    let e2e = start_e2e("e2e-close", Options::default()).await;
+    let session = e2e.open().await;
+    let marker = e2e.fake.home.join("finished");
+    let command = format!("sleep 5; touch {}", marker.display());
+    let run = e2e.run(&session, &command, false, 60);
+    let close = async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let started = std::time::Instant::now();
+        let msg = e2e
+            .call("close_session", json!({"session_id": session}))
+            .await;
+        (msg, started.elapsed())
+    };
+    let (result, (closed, took)) = tokio::join!(run, close);
+    assert!(result_text(&closed).contains("closed"), "{closed}");
+    assert!(took < Duration::from_secs(3), "close took {took:?}");
+    assert!(result.unwrap_err().contains("closed"));
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert!(
+        !marker.exists(),
+        "the command kept running after close_session"
+    );
+    let listing = result_text(&e2e.call("list_servers", json!({})).await);
+    assert!(listing.contains("active sessions: 0"), "{listing}");
+}
+
+#[tokio::test]
+#[ignore = "takes about a minute; run with --ignored"]
+async fn e2e_quiet_command_of_45_seconds_and_an_idle_minute() {
+    let e2e = start_e2e("e2e-long", Options::default()).await;
+    let session = e2e.open().await;
+    for isolated in [false, true] {
+        let (code, output) = e2e
+            .run(&session, "sleep 45; echo done", isolated, 120)
+            .await
+            .unwrap();
+        assert_eq!(
+            (code, output.as_str()),
+            (0, "done\n"),
+            "isolated={isolated}"
+        );
+    }
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    for isolated in [false, true] {
+        let (code, output) = e2e.run(&session, "echo alive", isolated, 10).await.unwrap();
+        assert_eq!(
+            (code, output.as_str()),
+            (0, "alive\n"),
+            "isolated={isolated}"
+        );
+    }
 }
