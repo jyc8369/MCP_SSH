@@ -10,7 +10,7 @@ use std::{
     net::SocketAddr,
     os::{
         fd::{FromRawFd, OwnedFd},
-        unix::process::CommandExt,
+        unix::process::{CommandExt, ExitStatusExt},
     },
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -205,6 +205,19 @@ fn base_command(shared: &Shared, shell: Shell) -> Command {
     command
 }
 
+fn sig_from_number(number: i32) -> Sig {
+    match number {
+        libc::SIGTERM => Sig::TERM,
+        libc::SIGKILL => Sig::KILL,
+        libc::SIGINT => Sig::INT,
+        libc::SIGHUP => Sig::HUP,
+        libc::SIGQUIT => Sig::QUIT,
+        libc::SIGABRT => Sig::ABRT,
+        libc::SIGPIPE => Sig::PIPE,
+        other => Sig::Custom(other.to_string()),
+    }
+}
+
 fn signal_number(signal: &Sig) -> Option<i32> {
     match signal {
         Sig::TERM => Some(libc::SIGTERM),
@@ -368,8 +381,26 @@ impl Conn {
                 }
             };
             tokio::join!(out, err);
-            let status = child.wait().await.ok().and_then(|s| s.code()).unwrap_or(255);
-            let _ = handle.exit_status_request(channel, status as u32).await;
+            match child.wait().await {
+                Ok(status) => match (status.code(), status.signal()) {
+                    (Some(code), _) => {
+                        let _ = handle.exit_status_request(channel, code as u32).await;
+                    }
+                    (None, Some(signal)) => {
+                        let _ = handle
+                            .exit_signal_request(
+                                channel,
+                                sig_from_number(signal),
+                                false,
+                                String::new(),
+                                String::new(),
+                            )
+                            .await;
+                    }
+                    _ => {}
+                },
+                Err(_) => {}
+            }
             let _ = handle.eof(channel).await;
             let _ = handle.close(channel).await;
         });

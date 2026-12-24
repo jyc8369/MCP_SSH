@@ -37,6 +37,8 @@ mod http;
 mod support;
 
 const MAX_OUTPUT_BYTES: usize = 64 * 1024;
+/// Longest line the persistent shell is sent. The terminal cuts a line at 4095 bytes on Linux.
+const MAX_LINE_BYTES: usize = 4000;
 const HEAD_BYTES: usize = MAX_OUTPUT_BYTES / 2;
 const TAIL_BYTES: usize = MAX_OUTPUT_BYTES / 2;
 const COMMAND_TIMED_OUT: &str =
@@ -141,7 +143,10 @@ struct SessionStore(Arc<Mutex<HashMap<String, Arc<SessionHandle>>>>);
 
 struct SessionHandle {
     server_name: String,
+    /// Queue of the persistent shell; its commands run one at a time.
     command_tx: mpsc::UnboundedSender<SessionCommand>,
+    /// The SSH connection; isolated commands open their own channels on it.
+    ssh: Arc<client::Handle<HostKeyChecker>>,
     last_used: Mutex<tokio::time::Instant>,
 }
 
@@ -149,10 +154,51 @@ enum SessionCommand {
     Run {
         command: String,
         timeout_secs: u64,
-        isolated: bool,
-        reply: oneshot::Sender<std::result::Result<(String, i32), String>>,
+        reply: oneshot::Sender<std::result::Result<(String, i32), CommandError>>,
     },
     Close,
+}
+
+/// Why a command did not produce an exit code.
+#[derive(Debug)]
+struct CommandError {
+    message: String,
+    /// Output received before the failure.
+    partial: String,
+    /// The persistent shell or the connection is gone; the session cannot be used again.
+    ends_session: bool,
+}
+
+impl CommandError {
+    fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            partial: String::new(),
+            ends_session: false,
+        }
+    }
+
+    fn fatal(message: impl Into<String>) -> Self {
+        Self {
+            ends_session: true,
+            ..Self::new(message)
+        }
+    }
+
+    fn with_partial(mut self, partial: String) -> Self {
+        self.partial = partial;
+        self
+    }
+}
+
+impl std::fmt::Display for CommandError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)?;
+        if !self.partial.is_empty() {
+            write!(f, "\npartial output:\n{}", self.partial)?;
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -531,10 +577,12 @@ impl SshServer {
             .map_err(|error| McpError::internal_error(error, None))?;
 
             let (command_tx, command_rx) = mpsc::unbounded_channel();
-            tokio::spawn(run_session(session_handle, channel, command_rx));
+            let ssh = Arc::new(session_handle);
+            tokio::spawn(run_session(ssh.clone(), channel, command_rx));
             let handle = Arc::new(SessionHandle {
                 server_name: server.name.clone(),
                 command_tx,
+                ssh,
                 last_used: Mutex::new(tokio::time::Instant::now()),
             });
             let session_id = Uuid::new_v4().to_string();
@@ -647,7 +695,7 @@ impl SshServer {
 
     #[tool(
         name = "send_command",
-        description = "Run one command in an existing persistent SSH shell; cd and exported variables persist between calls. For Proxmox container commands, use `pct exec` with isolated=true; do not use interactive `pct enter` with this command tool. isolated=true runs without a controlling terminal, closes stdin, and collects output and exit code. It inherits the current directory and environment, but changes made by the command do not persist. The command's stdin is always empty. Jobs left running in the background (with &) can print into later results."
+        description = "Run one command on an open SSH session. isolated=false (default) types it into the session's persistent shell: cd and exported variables persist between calls, commands run one at a time, stdin is empty, and the command must be one line of about 3900 bytes at most without control characters except tab. isolated=true runs it on its own channel of the same connection, without a terminal and with stdin closed, through the user's login shell (`-lc`), so PATH matches an interactive login. It starts in the home directory, does not see cd or exported variables of the persistent shell and changes nothing there. Isolated commands may run in parallel, also next to the persistent shell. If the server refuses another channel, the call fails with an error. On timeout the isolated channel is closed and the remote process is asked to stop, but it may still run; the error carries the partial output. A timeout of the persistent shell closes the session. For Proxmox container commands use `pct exec <CTID> -- <command>` with isolated=true; do not use interactive `pct enter`. Output over 64 KB keeps the first and last 32 KB with a notice. Jobs left running in the background (with &) can print into later results of the persistent shell."
     )]
     async fn send_command(
         &self,
@@ -663,39 +711,46 @@ impl SshServer {
                     None,
                 ));
             }
+            if !input.isolated && command.chars().any(|c| c.is_control() && c != '\t') {
+                return Err(McpError::invalid_params(
+                    "the persistent shell takes no control characters except tab; \
+                     remove them or use isolated=true",
+                    None,
+                ));
+            }
             let timeout_secs = input
                 .timeout_secs
                 .unwrap_or(DEFAULT_COMMAND_TIMEOUT_SECS)
                 .clamp(1, MAX_COMMAND_TIMEOUT_SECS);
             *handle.last_used.lock().await = tokio::time::Instant::now();
-            let (reply, response) = oneshot::channel();
-            handle
-                .command_tx
-                .send(SessionCommand::Run {
+            let result = if input.isolated {
+                run_isolated(&handle.ssh, command, timeout_secs).await
+            } else {
+                let (reply, response) = oneshot::channel();
+                match handle.command_tx.send(SessionCommand::Run {
                     command: command.to_owned(),
                     timeout_secs,
-                    isolated: input.isolated,
                     reply,
-                })
-                .map_err(|_| {
-                    McpError::internal_error("SSH session has ended; open a new session", None)
-                })?;
-            let (output, exit_code) = match response.await {
-                Ok(Ok(result)) => result,
-                Ok(Err(error)) => {
-                    // After a timeout the session loop ends and the shell is closed, so the
-                    // handle is dead. Drop it now instead of waiting for the idle reaper.
-                    if error.contains("timed out") {
+                }) {
+                    Ok(()) => response.await.unwrap_or_else(|_| {
+                        Err(CommandError::fatal(
+                            "SSH session closed before the command completed",
+                        ))
+                    }),
+                    Err(_) => Err(CommandError::fatal(
+                        "SSH session has ended; open a new session",
+                    )),
+                }
+            };
+            let (output, exit_code) = match result {
+                Ok(result) => result,
+                Err(error) => {
+                    // The session cannot be used again; drop it now instead of waiting for the
+                    // idle reaper.
+                    if error.ends_session {
                         self.sessions.0.lock().await.remove(&input.session_id);
                     }
-                    return Err(McpError::internal_error(error, None));
-                }
-                Err(_) => {
-                    self.sessions.0.lock().await.remove(&input.session_id);
-                    return Err(McpError::internal_error(
-                        "SSH session closed before the command completed",
-                        None,
-                    ));
+                    return Err(McpError::internal_error(error.to_string(), None));
                 }
             };
             *handle.last_used.lock().await = tokio::time::Instant::now();
@@ -864,7 +919,9 @@ async fn start_shell(
 ) -> std::result::Result<(), String> {
     let id = Uuid::new_v4().simple().to_string();
     let setup = format!(
-        "export TERM=dumb; PS1=; PROMPT=; stty -echo 2>/dev/null; printf '\\n%s%s\\n' {READY_PREFIX} {id}__\n"
+        "export TERM=dumb; PS1=; PROMPT=; \
+         if [ -n \"$BASH_VERSION\" ]; then set +o emacs +o vi +H; elif [ -n \"$ZSH_VERSION\" ]; then unsetopt zle banghist; fi; \
+         stty -echo 2>/dev/null; printf '\\n%s%s\\n' {READY_PREFIX} {id}__\n"
     );
     async {
         channel.write_all(setup.as_bytes()).await?;
@@ -881,10 +938,11 @@ async fn start_shell(
     )
     .await
     .map(|_| ())
+    .map_err(|e| e.message)
 }
 
 async fn run_session<H: Handler<Error = russh::Error>>(
-    ssh_handle: client::Handle<H>,
+    ssh_handle: Arc<client::Handle<H>>,
     channel: impl AsyncRead + tokio::io::AsyncWrite + Unpin,
     command_rx: mpsc::UnboundedReceiver<SessionCommand>,
 ) {
@@ -899,6 +957,33 @@ fn end_marker_command(id: &str) -> String {
     format!("printf '\\n%s%s:%s\\n' {COMMAND_PREFIX} {id}__ \"$?\"")
 }
 
+/// Single-quotes text for a POSIX shell.
+fn shell_quote(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "'\\''"))
+}
+
+/// The one line typed into the persistent shell for a command. The command is a quoted argument
+/// of `eval` (called through `command`, so that a syntax error in the command ends only the eval
+/// and not the rest of the line in dash), so the typed text has no history expansion, no completion and no stray framing,
+/// and it still runs in the current shell, where cd and exports persist. Its stdin is /dev/null,
+/// so a command that reads input cannot consume the framing that follows it. A line the terminal
+/// could cut is refused: a cut line would leave the quote open and never run a partial command.
+fn persistent_line(command: &str, id: &str) -> std::result::Result<String, CommandError> {
+    let line = format!(
+        "command eval {} </dev/null; {}\n",
+        shell_quote(command),
+        end_marker_command(id)
+    );
+    if line.len() > MAX_LINE_BYTES {
+        return Err(CommandError::new(format!(
+            "command is too long for the persistent shell ({} of {MAX_LINE_BYTES} bytes after quoting); \
+             use isolated=true or put the commands in a script on the server",
+            line.len()
+        )));
+    }
+    Ok(line)
+}
+
 /// Runs queued commands one at a time on an already initialized remote shell.
 async fn run_commands(
     mut channel: impl AsyncRead + tokio::io::AsyncWrite + Unpin,
@@ -910,41 +995,36 @@ async fn run_commands(
             SessionCommand::Run {
                 command,
                 timeout_secs,
-                isolated,
                 reply,
             } => {
                 let id = Uuid::new_v4().simple().to_string();
                 let marker = format!("{COMMAND_PREFIX}{id}__");
-                let command_input = if isolated {
-                    isolated_command_script(&command, &id)
-                } else {
-                    // The command group runs in the current shell, so cd and exports persist.
-                    // Its stdin is /dev/null so a command that reads input cannot consume the
-                    // framing line that follows it.
-                    format!("{{ {command}\n}} </dev/null\n{}\n", end_marker_command(&id))
+                let line = match persistent_line(&command, &id) {
+                    Ok(line) => line,
+                    Err(error) => {
+                        let _ = reply.send(Err(error));
+                        continue;
+                    }
                 };
                 let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
-                let result = async {
+                let result: std::result::Result<(String, i32), CommandError> = async {
                     // The write is bounded by the command timeout too: a stalled connection
                     // must not hang the session.
                     timeout_at(deadline, async {
-                        channel.write_all(command_input.as_bytes()).await?;
+                        channel.write_all(line.as_bytes()).await?;
                         channel.flush().await
                     })
                     .await
-                    .map_err(|_| COMMAND_TIMED_OUT.to_owned())?
-                    .map_err(|e| format!("failed to send command: {e}"))?;
+                    .map_err(|_| CommandError::fatal(COMMAND_TIMED_OUT))?
+                    .map_err(|e| CommandError::fatal(format!("failed to send command: {e}")))?;
                     let (output, exit_code) =
                         read_until_marker(&mut channel, marker.as_bytes(), true, deadline).await?;
                     Ok((output.into_text(), exit_code.unwrap_or(-1)))
                 }
                 .await;
-                let timed_out = result
-                    .as_ref()
-                    .err()
-                    .is_some_and(|e: &String| e.contains("timed out"));
+                let ends_session = result.as_ref().err().is_some_and(|e| e.ends_session);
                 let _ = reply.send(result);
-                if timed_out {
+                if ends_session {
                     break;
                 }
             }
@@ -953,26 +1033,88 @@ async fn run_commands(
     let _ = channel.shutdown().await;
 }
 
-fn isolated_command_script(command: &str, id: &str) -> String {
-    let suffix = Uuid::new_v4().simple().to_string().to_uppercase();
-    let output_var = format!("__LITE_SSH_OUTPUT_{suffix}");
-    let pid_var = format!("__LITE_SSH_PID_{suffix}");
-    let result_var = format!("__LITE_SSH_RESULT_{suffix}");
+/// Runs one command on its own exec channel of the SSH connection: no terminal, stdin closed,
+/// the real exit status. The command goes through the user's login shell (`-lc`), so PATH is the
+/// same as in an interactive login; it starts in the home directory and shares nothing with the
+/// persistent shell.
+async fn run_isolated(
+    ssh: &client::Handle<HostKeyChecker>,
+    command: &str,
+    timeout_secs: u64,
+) -> std::result::Result<(String, i32), CommandError> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
+    let mut channel = ssh.channel_open_session().await.map_err(|e| {
+        if ssh.is_closed() {
+            CommandError::fatal(format!("SSH connection is closed: {e}"))
+        } else {
+            CommandError::new(format!(
+                "the server refused another channel for an isolated command ({e}); \
+                 use isolated=false or close other commands first"
+            ))
+        }
+    })?;
+    let line = format!("exec \"$SHELL\" -lc {}", shell_quote(command));
+    async {
+        channel.exec(true, line).await?;
+        channel.eof().await
+    }
+    .await
+    .map_err(|e| CommandError::new(format!("could not start the isolated command: {e}")))?;
 
-    format!(
-        "if {output_var}=$(mktemp); then\n\
-         ( {command}\n) </dev/null >\"${{{output_var}}}\" 2>&1 &\n\
-         {pid_var}=$!\n\
-         wait \"${{{pid_var}}}\"\n\
-         {result_var}=$?\n\
-         case \"${{{result_var}}}\" in ''|*[!0-9]*) {result_var}=125 ;; esac\n\
-         cat \"${{{output_var}}}\"\n\
-         rm -f \"${{{output_var}}}\"\n\
-         printf '\\n%s%s:%s\\n' {COMMAND_PREFIX} {id}__ \"${{{result_var}}}\"\n\
-         else\n\
-         printf '\\n%s%s:125\\n' {COMMAND_PREFIX} {id}__\n\
-         fi\n"
-    )
+    let mut output = OutputCollector::default();
+    let mut status = None;
+    loop {
+        match timeout_at(deadline, channel.wait()).await {
+            Err(_) => {
+                // Ask the remote process to stop and give up the channel. A process that
+                // ignores the signal, or a child it started, may keep running.
+                let _ = channel.signal(russh::Sig::TERM).await;
+                let _ = channel.close().await;
+                return Err(CommandError::new(format!(
+                    "command timed out after {timeout_secs} s; the isolated channel was closed \
+                     and the remote process may still be running"
+                ))
+                .with_partial(output.into_text()));
+            }
+            Ok(None) | Ok(Some(russh::ChannelMsg::Close)) => break,
+            Ok(Some(russh::ChannelMsg::Data { data }))
+            | Ok(Some(russh::ChannelMsg::ExtendedData { data, .. })) => output.push(&data),
+            Ok(Some(russh::ChannelMsg::ExitStatus { exit_status })) => {
+                status = Some(exit_status as i32);
+            }
+            Ok(Some(russh::ChannelMsg::ExitSignal { signal_name, .. })) => {
+                status = Some(128 + signal_number(&signal_name));
+            }
+            Ok(Some(_)) => {}
+        }
+    }
+    match status {
+        Some(code) => Ok((output.into_text(), code)),
+        None => Err(CommandError::new(
+            "the isolated command ended without an exit status; the connection may have been lost",
+        )
+        .with_partial(output.into_text())),
+    }
+}
+
+/// Signal number a shell reports for a process killed by `signal` (128 + number).
+fn signal_number(signal: &russh::Sig) -> i32 {
+    use russh::Sig;
+    match signal {
+        Sig::HUP => 1,
+        Sig::INT => 2,
+        Sig::QUIT => 3,
+        Sig::ILL => 4,
+        Sig::ABRT => 6,
+        Sig::FPE => 8,
+        Sig::KILL => 9,
+        Sig::USR1 => 10,
+        Sig::SEGV => 11,
+        Sig::PIPE => 13,
+        Sig::ALRM => 14,
+        Sig::TERM => 15,
+        Sig::Custom(_) => 0,
+    }
 }
 
 /// Result of looking for a complete marker line in a buffer.
@@ -1076,6 +1218,10 @@ impl OutputCollector {
         }
     }
 
+    fn take_text(&mut self) -> String {
+        std::mem::take(self).into_text()
+    }
+
     /// The kept text with a notice for the omitted bytes between head and tail.
     fn into_text(mut self) -> String {
         if self.tail.len() > TAIL_BYTES {
@@ -1103,7 +1249,7 @@ async fn read_until_marker<R: AsyncRead + Unpin>(
     marker: &[u8],
     with_status: bool,
     deadline: tokio::time::Instant,
-) -> std::result::Result<(OutputCollector, Option<i32>), String> {
+) -> std::result::Result<(OutputCollector, Option<i32>), CommandError> {
     // A marker line is at most the marker, a colon, a status and a line break.
     let keep = marker.len() + 16;
     let mut output = OutputCollector::default();
@@ -1112,10 +1258,11 @@ async fn read_until_marker<R: AsyncRead + Unpin>(
     loop {
         let read = timeout_at(deadline, reader.read(&mut chunk))
             .await
-            .map_err(|_| COMMAND_TIMED_OUT.to_owned())?
-            .map_err(|e| format!("failed to read SSH channel: {e}"))?;
+            .map_err(|_| CommandError::fatal(COMMAND_TIMED_OUT).with_partial(output.take_text()))?
+            .map_err(|e| CommandError::fatal(format!("failed to read SSH channel: {e}")))?;
         if read == 0 {
-            return Err("remote shell closed the SSH channel".into());
+            return Err(CommandError::fatal("remote shell closed the SSH channel")
+                .with_partial(output.take_text()));
         }
         window.extend_from_slice(&chunk[..read]);
         match scan_marker(&window, marker, with_status) {
@@ -1445,10 +1592,12 @@ mod tests {
 
     #[tokio::test]
     async fn reaper_closes_a_session_idle_past_the_limit() {
+        let (live, _) = open_live(Options::default()).await;
         let (command_tx, mut command_rx) = mpsc::unbounded_channel();
         let session = Arc::new(SessionHandle {
             server_name: "alpha".into(),
             command_tx,
+            ssh: live.ssh.clone(),
             last_used: Mutex::new(tokio::time::Instant::now() - Duration::from_secs(100)),
         });
         let store = SessionStore(Arc::new(Mutex::new(HashMap::from([(
@@ -1467,10 +1616,12 @@ mod tests {
 
     #[tokio::test]
     async fn reaper_keeps_a_recently_used_session() {
+        let (live, _) = open_live(Options::default()).await;
         let (command_tx, mut command_rx) = mpsc::unbounded_channel();
         let session = Arc::new(SessionHandle {
             server_name: "alpha".into(),
             command_tx,
+            ssh: live.ssh.clone(),
             last_used: Mutex::new(tokio::time::Instant::now()),
         });
         let store = SessionStore(Arc::new(Mutex::new(HashMap::from([(
@@ -1884,17 +2035,17 @@ mod tests {
         tx: &mpsc::UnboundedSender<SessionCommand>,
         command: &str,
         timeout_secs: u64,
-        isolated: bool,
-    ) -> std::result::Result<(String, i32), String> {
+    ) -> std::result::Result<(String, i32), CommandError> {
         let (reply, response) = oneshot::channel();
         tx.send(SessionCommand::Run {
             command: command.to_owned(),
             timeout_secs,
-            isolated,
             reply,
         })
-        .map_err(|_| "session loop ended".to_owned())?;
-        response.await.map_err(|_| "no reply".to_owned())?
+        .map_err(|_| CommandError::fatal("session loop ended"))?;
+        response
+            .await
+            .map_err(|_| CommandError::fatal("no reply"))?
     }
 
     #[tokio::test]
@@ -1902,57 +2053,15 @@ mod tests {
         let (tx, rx) = mpsc::unbounded_channel();
         tokio::spawn(run_commands(local_shell(), rx));
 
-        let (output, code) = run_one(&tx, "cat", 5, false).await.expect("cat returns");
+        let (output, code) = run_one(&tx, "cat", 5).await.expect("cat returns");
         assert_eq!((output.trim(), code), ("", 0));
 
         // The shell stays usable and keeps its state between commands.
-        run_one(&tx, "cd /tmp", 5, false).await.expect("cd");
-        let (output, code) = run_one(&tx, "pwd", 5, false).await.expect("pwd");
+        run_one(&tx, "cd /tmp", 5).await.expect("cd");
+        let (output, code) = run_one(&tx, "pwd", 5).await.expect("pwd");
         assert_eq!((output.trim(), code), ("/tmp", 0));
-        let (_, code) = run_one(&tx, "false", 5, false).await.expect("false");
+        let (_, code) = run_one(&tx, "false", 5).await.expect("false");
         assert_eq!(code, 1);
-    }
-
-    #[tokio::test]
-    async fn isolated_command_returns_output_and_exit_code() {
-        let (tx, rx) = mpsc::unbounded_channel();
-        tokio::spawn(run_commands(local_shell(), rx));
-
-        let (output, code) = run_one(&tx, "echo hi; exit 3", 5, true)
-            .await
-            .expect("isolated");
-        assert_eq!((output.trim(), code), ("hi", 3));
-        let (output, code) = run_one(&tx, "echo again", 5, false)
-            .await
-            .expect("persistent");
-        assert_eq!((output.trim(), code), ("again", 0));
-    }
-
-    #[tokio::test]
-    async fn isolated_command_preserves_exit_codes_and_trailing_comments() {
-        let (tx, rx) = mpsc::unbounded_channel();
-        tokio::spawn(run_commands(local_shell(), rx));
-        for (command, expected) in [
-            ("exit 0", 0),
-            ("exit 3", 3),
-            ("exit 42", 42),
-            ("definitely_not_a_command_xyz", 127),
-            ("sh -c 'kill -TERM $$'", 143),
-            ("exit 255", 255),
-            ("false", 1),
-            ("echo commented # trailing comment", 0),
-            (": # no output", 0),
-        ] {
-            let (output, code) = run_one(&tx, command, 15, true)
-                .await
-                .unwrap_or_else(|error| panic!("{command}: {error}"));
-            assert_eq!(code, expected, "command: {command}");
-            if command == "echo commented # trailing comment" {
-                assert_eq!(output.trim(), "commented");
-            } else if command == ": # no output" {
-                assert_eq!(output.trim(), "");
-            }
-        }
     }
 
     #[tokio::test]
@@ -1960,8 +2069,9 @@ mod tests {
         let (tx, rx) = mpsc::unbounded_channel();
         tokio::spawn(run_commands(local_shell(), rx));
 
-        let error = run_one(&tx, "sleep 5", 1, false).await.unwrap_err();
-        assert!(error.contains("timed out"), "unexpected error: {error}");
+        let error = run_one(&tx, "sleep 5", 1).await.unwrap_err();
+        assert!(error.message.contains("timed out"), "unexpected error: {error}");
+        assert!(error.ends_session);
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert!(tx.is_closed(), "loop should have ended after the timeout");
     }
@@ -1971,15 +2081,8 @@ mod tests {
         let registry = TestFile::new();
         registry.write(HOST_A);
         let server = server_for(registry.0.clone());
-
-        let (command_tx, command_rx) = mpsc::unbounded_channel();
-        tokio::spawn(run_commands(local_shell(), command_rx));
-        let handle = Arc::new(SessionHandle {
-            server_name: "alpha".into(),
-            command_tx,
-            last_used: Mutex::new(tokio::time::Instant::now()),
-        });
-        server.sessions.0.lock().await.insert("s1".into(), handle);
+        let (live, _) = open_live(Options::default()).await;
+        server.sessions.0.lock().await.insert("s1".into(), live.session());
 
         let result = server
             .send_command(Parameters(CommandRequest {
@@ -1997,7 +2100,8 @@ mod tests {
 
     /// A persistent shell on the in-process server, started the way open_session starts it.
     struct Live {
-        _server: FakeSsh,
+        server: FakeSsh,
+        ssh: Arc<client::Handle<HostKeyChecker>>,
         tx: mpsc::UnboundedSender<SessionCommand>,
     }
 
@@ -2021,15 +2125,31 @@ mod tests {
             .expect("shell becomes ready");
         let opened_in = started.elapsed();
         let (tx, rx) = mpsc::unbounded_channel();
-        tokio::spawn(run_session(handle, channel, rx));
-        (Live { _server: server, tx }, opened_in)
+        let ssh = Arc::new(handle);
+        tokio::spawn(run_session(ssh.clone(), channel, rx));
+        (Live { server, ssh, tx }, opened_in)
     }
 
     impl Live {
         async fn run(&self, command: &str) -> (String, i32) {
-            run_one(&self.tx, command, 20, false)
+            run_one(&self.tx, command, 20)
                 .await
                 .unwrap_or_else(|error| panic!("{command}: {error}"))
+        }
+
+        async fn isolated(&self, command: &str) -> (String, i32) {
+            run_isolated(&self.ssh, command, 20)
+                .await
+                .unwrap_or_else(|error| panic!("{command}: {error}"))
+        }
+
+        fn session(&self) -> Arc<SessionHandle> {
+            Arc::new(SessionHandle {
+                server_name: "alpha".into(),
+                command_tx: self.tx.clone(),
+                ssh: self.ssh.clone(),
+                last_used: Mutex::new(tokio::time::Instant::now()),
+            })
         }
     }
 
@@ -2127,8 +2247,8 @@ mod tests {
         let (tx, rx) = mpsc::unbounded_channel();
         tokio::spawn(run_commands(stalled, rx));
         let started = std::time::Instant::now();
-        let error = run_one(&tx, "echo hello", 1, false).await.unwrap_err();
-        assert!(error.contains("timed out"), "unexpected error: {error}");
+        let error = run_one(&tx, "echo hello", 1).await.unwrap_err();
+        assert!(error.message.contains("timed out"), "unexpected error: {error}");
         assert!(started.elapsed() < Duration::from_secs(5));
     }
 
@@ -2176,5 +2296,168 @@ mod tests {
         assert!(output.contains("bytes omitted"), "no notice in {} bytes", output.len());
         assert!(output.trim_end().ends_with("60000"), "tail is {:?}", &output[output.len() - 20..]);
         assert!(output.len() < MAX_OUTPUT_BYTES + 100);
+    }
+
+    #[tokio::test]
+    async fn awkward_commands_run_unchanged_on_bash_and_dash() {
+        for shell in [Shell::Bash, Shell::Dash] {
+            let (live, _) = open_live(Options {
+                shell,
+                ..Options::default()
+            })
+            .await;
+            let tab = live.run("printf '%s\\n' \"a\tb\"").await;
+            assert_eq!(tab.1, 0, "{shell:?}");
+            assert!(tab.0.contains("a\tb"), "{shell:?}: tab changed: {:?}", tab.0);
+            let bang = live.run("echo \"hello!world\"").await;
+            assert_eq!(bang.1, 0, "{shell:?}: {:?}", bang.0);
+            assert!(bang.0.contains("hello!world"), "{shell:?}: {:?}", bang.0);
+            let quotes = live.run("echo 'it'\\''s' \"q\\\"d\" $((2+3)) '$HOME'").await;
+            assert!(quotes.0.contains("it's q\"d 5 $HOME"), "{shell:?}: {:?}", quotes.0);
+            // set -x must not break the framing of later commands.
+            live.run("set -x").await;
+            let traced = live.run("echo traced").await;
+            assert_eq!(traced.1, 0, "{shell:?}");
+            assert!(traced.0.contains("traced"), "{shell:?}: {:?}", traced.0);
+            live.run("set +x").await;
+            // A broken quote is an error of that command, not a hang or a lost session.
+            let (output, code) = live.run("echo it's").await;
+            assert_ne!(code, 0, "{shell:?}: {output:?}");
+            let after = live.run("echo still-alive").await;
+            assert!(after.0.contains("still-alive"), "{shell:?}: {:?}", after.0);
+        }
+    }
+
+    #[tokio::test]
+    async fn long_lines_run_whole_or_are_refused_never_cut() {
+        for shell in [Shell::Bash, Shell::Dash] {
+            let (live, _) = open_live(Options {
+                shell,
+                ..Options::default()
+            })
+            .await;
+            let body = "x".repeat(3000);
+            let (output, code) = live.run(&format!("printf %s {body}")).await;
+            assert_eq!(code, 0, "{shell:?}");
+            assert!(output.contains(&body) && !output.contains(&"x".repeat(3001)), "{shell:?}");
+            let error = run_one(&live.tx, &format!("printf %s {}", "y".repeat(6000)), 20)
+                .await
+                .unwrap_err();
+            assert!(error.message.contains("too long"), "{shell:?}: {error}");
+            assert!(!error.ends_session);
+            // Quoting grows the line, so the limit counts the line as sent.
+            let quotes = "'".repeat(1500);
+            let error = run_one(&live.tx, &format!("echo {quotes}"), 20).await.unwrap_err();
+            assert!(error.message.contains("too long"), "{shell:?}: {error}");
+            let (output, _) = live.run("echo fine").await;
+            assert!(output.contains("fine"), "{shell:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn isolated_command_returns_output_and_exit_code() {
+        let (live, _) = open_live(Options::default()).await;
+        let (output, code) = live.isolated("echo hi; echo err >&2; exit 3").await;
+        assert_eq!(code, 3);
+        assert!(output.contains("hi") && output.contains("err"), "{output:?}");
+        let (output, code) = live.run("echo again").await;
+        assert_eq!((output.trim(), code), ("again", 0));
+    }
+
+    #[tokio::test]
+    async fn isolated_command_preserves_exit_codes_and_trailing_comments() {
+        let (live, _) = open_live(Options::default()).await;
+        for (command, expected) in [
+            ("exit 0", 0),
+            ("exit 3", 3),
+            ("exit 42", 42),
+            ("definitely_not_a_command_xyz", 127),
+            ("sh -c 'kill -TERM $$'", 143),
+            ("exit 255", 255),
+            ("false", 1),
+            ("echo commented # trailing comment", 0),
+            (": # no output", 0),
+        ] {
+            let (output, code) = live.isolated(command).await;
+            assert_eq!(code, expected, "command: {command}");
+            if command == "echo commented # trailing comment" {
+                assert_eq!(output.trim(), "commented");
+            } else if command == ": # no output" {
+                assert_eq!(output.trim(), "");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn isolated_command_uses_the_login_shell_home_and_no_persistent_state() {
+        let (live, _) = open_live(Options {
+            profile: "export FROM_LOGIN_PROFILE=yes".into(),
+            ..Options::default()
+        })
+        .await;
+        live.run("cd /tmp; export PERSISTENT_ONLY=1").await;
+        let (output, code) = live
+            .isolated("pwd; echo ${FROM_LOGIN_PROFILE:-missing} ${PERSISTENT_ONLY:-unset}; if (exec </dev/tty) 2>/dev/null; then echo tty; else echo notty; fi")
+            .await;
+        assert_eq!(code, 0);
+        let home = live.server.home.display().to_string();
+        assert_eq!(
+            output.trim_end().lines().collect::<Vec<_>>(),
+            [home.as_str(), "yes unset", "notty"]
+        );
+        // The isolated command changed nothing in the persistent shell.
+        live.isolated("cd /; export PERSISTENT_ONLY=changed").await;
+        let (output, _) = live.run("pwd; echo $PERSISTENT_ONLY").await;
+        assert_eq!(output.trim_end().lines().collect::<Vec<_>>(), ["/tmp", "1"]);
+    }
+
+    #[tokio::test]
+    async fn isolated_commands_run_in_parallel_with_each_other_and_the_persistent_shell() {
+        let (live, _) = open_live(Options::default()).await;
+        let started = std::time::Instant::now();
+        let (a, b, c) = tokio::join!(
+            live.isolated("sleep 2; echo a"),
+            live.isolated("sleep 2; echo b"),
+            live.run("sleep 2; echo c"),
+        );
+        assert!(started.elapsed() < Duration::from_millis(3500), "ran one after another");
+        assert!(a.0.contains('a') && b.0.contains('b') && c.0.contains('c'));
+    }
+
+    #[tokio::test]
+    async fn isolated_timeout_returns_partial_output_and_keeps_the_session() {
+        let (live, _) = open_live(Options::default()).await;
+        let base = live.server.live_pids().len();
+        let error = run_isolated(&live.ssh, "echo partial-line; exec sleep 30", 2)
+            .await
+            .unwrap_err();
+        assert!(error.message.contains("timed out"), "{error}");
+        assert!(error.message.contains("may still be running"), "{error}");
+        assert!(error.partial.contains("partial-line"), "{error}");
+        assert!(!error.ends_session);
+        // The remote process was asked to stop.
+        for _ in 0..40 {
+            if live.server.live_pids().len() <= base {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(live.server.live_pids().len() <= base, "remote process still running");
+        // Persistent shell and further isolated commands are unaffected.
+        assert_eq!(live.isolated("echo after").await.1, 0);
+        assert!(live.run("echo persistent").await.0.contains("persistent"));
+    }
+
+    #[tokio::test]
+    async fn isolated_command_reports_a_refused_channel() {
+        let (live, _) = open_live(Options {
+            max_channels: 1,
+            ..Options::default()
+        })
+        .await;
+        let error = run_isolated(&live.ssh, "echo hi", 5).await.unwrap_err();
+        assert!(error.message.contains("refused another channel"), "{error}");
+        assert!(!error.ends_session);
+        assert!(live.run("echo hi").await.0.contains("hi"));
     }
 }
