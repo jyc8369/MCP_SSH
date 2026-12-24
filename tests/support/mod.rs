@@ -536,3 +536,14 @@ impl server::Handler for Conn {
         Ok(())
     }
 }
+
+impl Drop for Conn {
+    /// Like a real server: when the connection ends, the shells on a pty get a hangup.
+    fn drop(&mut self) {
+        for chan in self.channels.values() {
+            if let (Some(pid), true) = (chan.pid, chan.pty.is_some()) {
+                unsafe { libc::kill(-pid, libc::SIGHUP) };
+            }
+        }
+    }
+}
