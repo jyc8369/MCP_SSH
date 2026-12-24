@@ -1613,6 +1613,12 @@ fn start_idle_reaper(sessions: SessionStore, idle_secs: u64) {
     });
 }
 
+/// A session is idle when nothing ran for the idle time; one with a running command is not.
+async fn is_idle(session: &SessionHandle, idle_secs: u64) -> bool {
+    session.running.load(Ordering::SeqCst) == 0
+        && session.last_used.lock().await.elapsed().as_secs() >= idle_secs
+}
+
 async fn reap_expired(sessions: &SessionStore, idle_secs: u64) {
     let snapshot: Vec<(String, Arc<SessionHandle>)> = {
         let map = sessions.0.lock().await;
@@ -1622,7 +1628,7 @@ async fn reap_expired(sessions: &SessionStore, idle_secs: u64) {
     };
     let mut expired = Vec::new();
     for (id, session) in snapshot {
-        if session.last_used.lock().await.elapsed().as_secs() >= idle_secs {
+        if is_idle(&session, idle_secs).await {
             expired.push(id);
         }
     }
@@ -1630,7 +1636,7 @@ async fn reap_expired(sessions: &SessionStore, idle_secs: u64) {
     for id in expired {
         // A command may have arrived since the snapshot; check again before closing.
         let still_idle = match map.get(&id) {
-            Some(session) => session.last_used.lock().await.elapsed().as_secs() >= idle_secs,
+            Some(session) => is_idle(session, idle_secs).await,
             None => false,
         };
         if still_idle && let Some(session) = map.remove(&id) {
@@ -3008,5 +3014,24 @@ mod tests {
         let error =
             trust_host_key_in(&known_hosts.0, "server.example", 22, &key, &fingerprint).unwrap_err();
         assert!(error.contains("cannot be read"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn reaper_keeps_a_session_with_a_running_command() {
+        let (live, _) = open_live(Options::default()).await;
+        let session = live.session();
+        *session.last_used.lock().await = tokio::time::Instant::now() - Duration::from_secs(100);
+        let store = SessionStore(Arc::new(Mutex::new(HashMap::from([(
+            "s1".into(),
+            session.clone(),
+        )]))));
+
+        let running = RunningCommand::start(&session.running);
+        reap_expired(&store, 10).await;
+        assert!(store.0.lock().await.get("s1").is_some(), "reaped during a command");
+
+        drop(running);
+        reap_expired(&store, 10).await;
+        assert!(store.0.lock().await.get("s1").is_none());
     }
 }
