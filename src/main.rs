@@ -587,13 +587,13 @@ impl SshServer {
         &self,
         Parameters(input): Parameters<TrustHostKeyRequest>,
     ) -> Result<CallToolResult, McpError> {
-        self.reload_registry().await.map_err(|error| {
-            McpError::internal_error(
-                format!("failed to reload SSH host configuration: {error:#}"),
-                None,
-            )
-        })?;
         self.capture_failure("trust_host_key", Some(&input.server), None, async {
+            self.reload_registry().await.map_err(|error| {
+                McpError::internal_error(
+                    format!("failed to reload SSH host configuration: {error:#}"),
+                    None,
+                )
+            })?;
             let server = self
                 .servers
                 .read()
@@ -2854,5 +2854,22 @@ mod tests {
     fn example_registry_loads() {
         let entries = parse_registry(include_str!("../host.example.json")).unwrap();
         assert!(validate_registry(entries).is_ok());
+    }
+
+    #[tokio::test]
+    async fn trust_host_key_records_a_registry_reload_failure_for_debug() {
+        let registry = TestFile::new();
+        registry.write("{");
+        let server = server_for(registry.0.clone());
+        let result = server
+            .trust_host_key(Parameters(TrustHostKeyRequest {
+                server: "alpha".into(),
+                fingerprint: "SHA256:x".into(),
+            }))
+            .await;
+        assert!(result.is_err());
+        let record = server.last_error.lock().await.clone().expect("failure recorded");
+        assert_eq!(record.operation, "trust_host_key");
+        assert!(record.detail.contains("reload"), "{}", record.detail);
     }
 }
