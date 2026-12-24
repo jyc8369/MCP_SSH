@@ -595,10 +595,7 @@ impl SshServer {
             validate_host(&destination).map_err(|e| McpError::invalid_params(e, None))?;
             let known_hosts_path = home_dir().join(".ssh").join("known_hosts");
             let observed = Arc::new(Mutex::new(None));
-            let config = Arc::new(client::Config {
-                inactivity_timeout: Some(Duration::from_secs(self.connect_timeout_secs * 3)),
-                ..Default::default()
-            });
+            let config = client_config(self.connect_timeout_secs);
             let handle = timeout(
                 Duration::from_secs(self.connect_timeout_secs),
                 client::connect(
@@ -776,6 +773,12 @@ impl SshServer {
     }
 }
 
+fn client_config(connect_timeout_secs: u64) -> Arc<client::Config> {
+    let mut config = client::Config::default();
+    config.inactivity_timeout = Some(Duration::from_secs(connect_timeout_secs * 3));
+    Arc::new(config)
+}
+
 async fn connect_server(
     host: &str,
     username: &str,
@@ -796,10 +799,7 @@ async fn connect_server(
             known_hosts_path.display()
         ));
     }
-    let config = Arc::new(client::Config {
-        inactivity_timeout: Some(Duration::from_secs(connect_timeout_secs * 3)),
-        ..Default::default()
-    });
+    let config = client_config(connect_timeout_secs);
     let handler = HostKeyChecker {
         host: host.to_owned(),
         port,
