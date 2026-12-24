@@ -819,12 +819,6 @@ async fn connect_server(
     ),
     String,
 > {
-    if !known_hosts_path.exists() {
-        return Err(format!(
-            "known_hosts file not found at {}; add and verify the server key first",
-            known_hosts_path.display()
-        ));
-    }
     let config = client_config();
     let handler = HostKeyChecker {
         host: host.to_owned(),
@@ -2871,5 +2865,32 @@ mod tests {
         let record = server.last_error.lock().await.clone().expect("failure recorded");
         assert_eq!(record.operation, "trust_host_key");
         assert!(record.detail.contains("reload"), "{}", record.detail);
+    }
+
+    #[tokio::test]
+    async fn missing_known_hosts_still_reports_the_server_fingerprint() {
+        let server = FakeSsh::start(Options::default()).await;
+        let error = match connect_server(
+            "127.0.0.1",
+            "tester",
+            server.addr.port(),
+            &Authentication::Password {
+                password: "x".into(),
+            },
+            server.home.join(".ssh/known_hosts"),
+        )
+        .await
+        {
+            Ok(_) => panic!("an unknown host must not connect"),
+            Err(error) => error,
+        };
+        let fingerprint = server
+            .host_key
+            .fingerprint(russh::keys::HashAlg::Sha256)
+            .to_string();
+        assert!(error.contains("Unknown server key"), "{error}");
+        assert!(error.contains(&fingerprint), "{error}");
+        assert!(error.contains("trust_host_key"), "{error}");
+        assert!(!server.home.join(".ssh/known_hosts").exists());
     }
 }
