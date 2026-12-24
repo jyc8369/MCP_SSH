@@ -1652,10 +1652,18 @@ fn default_port() -> u16 {
     22
 }
 fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack
-        .windows(needle.len())
-        .position(|window| window == needle)
+    let first = *needle.first()?;
+    let mut from = 0;
+    while let Some(offset) = haystack[from..].iter().position(|byte| *byte == first) {
+        let at = from + offset;
+        if haystack[at..].starts_with(needle) {
+            return Some(at);
+        }
+        from = at + 1;
+    }
+    None
 }
+
 /// Turns raw terminal bytes into text. `start_cut` and a cut at the end mean the bytes were
 /// cut out of a longer stream, so a partial UTF-8 sequence there is dropped instead of shown as
 /// a replacement character.
@@ -3047,5 +3055,34 @@ mod tests {
         assert_eq!(pick_default_user(None, some("ops")), some("ops"));
         assert_eq!(pick_default_user(some(""), some("")), None);
         assert_eq!(pick_default_user(None, None), None);
+    }
+
+    #[tokio::test]
+    async fn marker_search_stays_linear_for_large_output() {
+        let marker = format!("{COMMAND_PREFIX}{}__", Uuid::new_v4().simple());
+        let (mut writer, mut reader) = tokio::io::duplex(64 * 1024);
+        let end = format!("\n{marker}:0\n");
+        let sender = tokio::spawn(async move {
+            let line = format!("{}\n", "0123456789abcdef".repeat(8));
+            let block = line.repeat(512);
+            for _ in 0..(120 * 1024 * 1024 / block.len()) {
+                writer.write_all(block.as_bytes()).await.unwrap();
+            }
+            writer.write_all(end.as_bytes()).await.unwrap();
+        });
+        let started = std::time::Instant::now();
+        let (_never_cancelled, cancel) = watch::channel(false);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+        let (output, status) = read_until_marker(&mut reader, marker.as_bytes(), true, deadline, cancel)
+            .await
+            .unwrap();
+        sender.await.unwrap();
+        assert_eq!(status, Some(0));
+        assert!(output.into_text().contains("bytes omitted"));
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "120 MB took {:?}",
+            started.elapsed()
+        );
     }
 }
