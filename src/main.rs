@@ -360,6 +360,12 @@ impl Handler for HostKeyChecker {
     }
 }
 
+/// The environment value wins over the settings file, but an empty one is no value.
+fn pick_default_user(from_env: Option<String>, from_file: Option<String>) -> Option<String> {
+    let usable = |user: &String| !user.trim().is_empty();
+    from_env.filter(usable).or(from_file.filter(usable))
+}
+
 /// Process-wide configuration resolved from the settings file and environment variables.
 #[derive(Clone)]
 struct Config {
@@ -395,10 +401,7 @@ impl Config {
 
         Ok(Self {
             registry_path,
-            default_user: env::var("SSH_USER")
-                .ok()
-                .or(settings.default_user)
-                .filter(|v| !v.trim().is_empty()),
+            default_user: pick_default_user(env::var("SSH_USER").ok(), settings.default_user),
             connect_timeout_secs: env::var("SSH_CONNECT_TIMEOUT_SECS")
                 .ok()
                 .and_then(|v| v.parse().ok())
@@ -3033,5 +3036,16 @@ mod tests {
         drop(running);
         reap_expired(&store, 10).await;
         assert!(store.0.lock().await.get("s1").is_none());
+    }
+
+    #[test]
+    fn empty_ssh_user_does_not_hide_the_settings_file_user() {
+        let some = |text: &str| Some(text.to_owned());
+        assert_eq!(pick_default_user(some(""), some("ops")), some("ops"));
+        assert_eq!(pick_default_user(some("  "), some("ops")), some("ops"));
+        assert_eq!(pick_default_user(some("root"), some("ops")), some("root"));
+        assert_eq!(pick_default_user(None, some("ops")), some("ops"));
+        assert_eq!(pick_default_user(some(""), some("")), None);
+        assert_eq!(pick_default_user(None, None), None);
     }
 }
