@@ -406,8 +406,8 @@ impl Conn {
                 }
             };
             tokio::join!(out, err);
-            match child.wait().await {
-                Ok(status) => match (status.code(), status.signal()) {
+            if let Ok(status) = child.wait().await {
+                match (status.code(), status.signal()) {
                     (Some(code), _) => {
                         let _ = handle.exit_status_request(channel, code as u32).await;
                     }
@@ -423,8 +423,7 @@ impl Conn {
                             .await;
                     }
                     _ => {}
-                },
-                Err(_) => {}
+                }
             }
             let _ = handle.eof(channel).await;
             let _ = handle.close(channel).await;
