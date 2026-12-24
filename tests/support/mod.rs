@@ -59,6 +59,8 @@ pub struct Options {
     pub profile: String,
     /// Number of session channels the server accepts; later ones are refused.
     pub max_channels: usize,
+    /// Also offer an ECDSA host key, next to the Ed25519 one.
+    pub ecdsa_host_key: bool,
 }
 
 impl Default for Options {
@@ -67,6 +69,7 @@ impl Default for Options {
             shell: Shell::Bash,
             profile: String::new(),
             max_channels: usize::MAX,
+            ecdsa_host_key: false,
         }
     }
 }
@@ -82,6 +85,7 @@ pub struct FakeSsh {
     pub addr: SocketAddr,
     pub home: PathBuf,
     pub host_key: PublicKey,
+    pub ecdsa_host_key: Option<PublicKey>,
     shared: Arc<Shared>,
     accept_task: tokio::task::JoinHandle<()>,
 }
@@ -100,7 +104,18 @@ impl FakeSsh {
         let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
         let host_key = key.public_key().clone();
         let mut config = server::Config::default();
+        let ecdsa = options.ecdsa_host_key.then(|| {
+            PrivateKey::random(
+                &mut rand::rng(),
+                Algorithm::Ecdsa {
+                    curve: russh::keys::EcdsaCurve::NistP256,
+                },
+            )
+            .unwrap()
+        });
+        let ecdsa_host_key = ecdsa.as_ref().map(|key| key.public_key().clone());
         config.keys = vec![key];
+        config.keys.extend(ecdsa);
         config.auth_rejection_time = std::time::Duration::from_millis(1);
         config.inactivity_timeout = Some(std::time::Duration::from_secs(3600));
         let config = Arc::new(config);
@@ -131,6 +146,7 @@ impl FakeSsh {
             addr,
             home,
             host_key,
+            ecdsa_host_key,
             shared,
             accept_task,
         }
@@ -138,10 +154,19 @@ impl FakeSsh {
 
     /// Records the host key in the scratch HOME the way the user would after verifying it.
     pub fn trust_host_key(&self) {
+        self.trust(&self.host_key);
+    }
+
+    /// Records only the ECDSA host key; the server must have been started with one.
+    pub fn trust_ecdsa_host_key(&self) {
+        self.trust(self.ecdsa_host_key.as_ref().expect("server has no ECDSA host key"));
+    }
+
+    fn trust(&self, key: &PublicKey) {
         russh::keys::known_hosts::learn_known_hosts_path(
             &self.addr.ip().to_string(),
             self.addr.port(),
-            &self.host_key,
+            key,
             self.home.join(".ssh/known_hosts"),
         )
         .unwrap();

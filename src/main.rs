@@ -220,13 +220,16 @@ struct CommandRequest {
     isolated: bool,
 }
 
+/// Algorithm name, fingerprint, verdict and key of the server key seen during a handshake.
+type ObservedKey = (String, String, HostKeyStatus, russh::keys::PublicKey);
+
 #[derive(Clone)]
 struct HostKeyChecker {
     host: String,
     port: u16,
     known_hosts_path: PathBuf,
     accept_any: bool,
-    observed: Arc<Mutex<Option<(String, String, HostKeyStatus, russh::keys::PublicKey)>>>,
+    observed: Arc<Mutex<Option<ObservedKey>>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -234,6 +237,8 @@ enum HostKeyStatus {
     Known,
     Unknown,
     Changed,
+    /// known_hosts cannot be read or has an invalid entry for this host.
+    Unreadable,
 }
 
 #[derive(Debug, PartialEq)]
@@ -260,6 +265,11 @@ fn trust_host_key_in(
         HostKeyStatus::Known => return Ok(TrustOutcome::AlreadyTrusted),
         HostKeyStatus::Changed => {
             return Err("known_hosts has a different key for this host; refusing".into());
+        }
+        HostKeyStatus::Unreadable => {
+            return Err("known_hosts cannot be read or has an invalid entry for this host; \
+                        fix or remove that entry first"
+                .into());
         }
         HostKeyStatus::Unknown => {}
     }
@@ -294,8 +304,39 @@ fn classify_host_key(result: std::result::Result<bool, russh::keys::Error>) -> H
         Ok(true) => HostKeyStatus::Known,
         Ok(false) => HostKeyStatus::Unknown,
         Err(russh::keys::Error::KeyChanged { .. }) => HostKeyStatus::Changed,
-        Err(_) => HostKeyStatus::Unknown,
+        Err(_) => HostKeyStatus::Unreadable,
     }
+}
+
+/// Host key algorithms recorded for the host in known_hosts, in file order. An RSA key can be
+/// offered by the server under any of its signature algorithms.
+fn recorded_key_algorithms(
+    host: &str,
+    port: u16,
+    known_hosts_path: &Path,
+) -> std::result::Result<Vec<russh::keys::Algorithm>, russh::keys::Error> {
+    use russh::keys::{Algorithm, HashAlg};
+    let mut algorithms = Vec::new();
+    for (_, key) in russh::keys::known_hosts::known_host_keys_path(host, port, known_hosts_path)? {
+        let candidates = match key.algorithm() {
+            Algorithm::Rsa { .. } => vec![
+                Algorithm::Rsa {
+                    hash: Some(HashAlg::Sha512),
+                },
+                Algorithm::Rsa {
+                    hash: Some(HashAlg::Sha256),
+                },
+                Algorithm::Rsa { hash: None },
+            ],
+            other => vec![other],
+        };
+        for algorithm in candidates {
+            if !algorithms.contains(&algorithm) {
+                algorithms.push(algorithm);
+            }
+        }
+    }
+    Ok(algorithms)
 }
 
 impl Handler for HostKeyChecker {
@@ -611,7 +652,7 @@ impl SshServer {
             validate_host(&destination).map_err(|e| McpError::invalid_params(e, None))?;
             let known_hosts_path = known_hosts_path();
             let observed = Arc::new(Mutex::new(None));
-            let config = client_config();
+            let config = client_config(Vec::new());
             let handle = timeout(
                 Duration::from_secs(self.connect_timeout_secs),
                 client::connect(
@@ -798,8 +839,18 @@ impl SshServer {
 
 /// A quiet command or an idle session must not drop the connection, so there is no inactivity
 /// limit; keepalives detect a connection that is really gone.
-fn client_config() -> Arc<client::Config> {
+fn client_config(recorded_keys: Vec<russh::keys::Algorithm>) -> Arc<client::Config> {
     let mut config = client::Config::default();
+    if !recorded_keys.is_empty() {
+        // Ask for the key types the user has already verified first, as OpenSSH does.
+        let mut keys = recorded_keys;
+        for algorithm in client::Config::default().preferred.key.iter() {
+            if !keys.contains(algorithm) {
+                keys.push(algorithm.clone());
+            }
+        }
+        config.preferred.key = keys.into();
+    }
     config.inactivity_timeout = None;
     config.keepalive_interval = Some(Duration::from_secs(15));
     config.keepalive_max = 3;
@@ -819,7 +870,9 @@ async fn connect_server(
     ),
     String,
 > {
-    let config = client_config();
+    let recorded_keys = recorded_key_algorithms(host, port, &known_hosts_path)
+        .map_err(|e| format!("known_hosts could not be read for {host}: {e}"))?;
+    let config = client_config(recorded_keys);
     let handler = HostKeyChecker {
         host: host.to_owned(),
         port,
@@ -834,6 +887,7 @@ async fn connect_server(
             let key = observed.try_lock().ok().and_then(|guard| guard.clone());
             match key {
                 Some((algorithm, fingerprint, HostKeyStatus::Unknown, _)) => format!("SSH handshake or host-key verification failed: Unknown server key ({algorithm} {fingerprint}). Verify this fingerprint out-of-band, then call trust_host_key."),
+                Some((_, _, HostKeyStatus::Unreadable, _)) => format!("SSH handshake or host-key verification failed: known_hosts has an invalid entry for {host}; fix or remove it."),
                 Some((_, _, HostKeyStatus::Changed, _)) => format!("SSH handshake or host-key verification failed: Server key CHANGED for {host}; refusing (possible attack)."),
                 _ => format!("SSH handshake or host-key verification failed: {e}"),
             }
@@ -2417,7 +2471,7 @@ mod tests {
 
     #[test]
     fn connection_has_keepalive_and_no_inactivity_limit() {
-        let config = client_config();
+        let config = client_config(Vec::new());
         assert_eq!(config.inactivity_timeout, None);
         assert_eq!(config.keepalive_interval, Some(Duration::from_secs(15)));
         assert_eq!(config.keepalive_max, 3);
@@ -2892,5 +2946,67 @@ mod tests {
         assert!(error.contains(&fingerprint), "{error}");
         assert!(error.contains("trust_host_key"), "{error}");
         assert!(!server.home.join(".ssh/known_hosts").exists());
+    }
+
+    async fn connect_to(server: &FakeSsh) -> std::result::Result<(), String> {
+        connect_server(
+            "127.0.0.1",
+            "tester",
+            server.addr.port(),
+            &Authentication::Password {
+                password: "x".into(),
+            },
+            server.home.join(".ssh/known_hosts"),
+        )
+        .await
+        .map(|_| ())
+    }
+
+    #[tokio::test]
+    async fn a_recorded_ecdsa_key_is_enough_when_the_server_also_has_ed25519() {
+        let server = FakeSsh::start(Options {
+            ecdsa_host_key: true,
+            ..Options::default()
+        })
+        .await;
+        server.trust_ecdsa_host_key();
+        connect_to(&server).await.expect("the recorded ECDSA key is the one offered");
+    }
+
+    #[tokio::test]
+    async fn an_invalid_known_hosts_entry_is_reported_as_unreadable_not_unknown() {
+        let server = FakeSsh::start(Options::default()).await;
+        fs::write(
+            server.home.join(".ssh/known_hosts"),
+            format!("[{}]:{} ssh-ed25519 not-base64!!\n", server.addr.ip(), server.addr.port()),
+        )
+        .unwrap();
+        let error = connect_to(&server).await.unwrap_err();
+        assert!(error.contains("known_hosts could not be read"), "{error}");
+        assert!(!error.contains("Unknown server key"), "{error}");
+        // An entry for another host does not matter.
+        fs::write(
+            server.home.join(".ssh/known_hosts"),
+            "other.example ssh-ed25519 not-base64!!\n",
+        )
+        .unwrap();
+        let error = connect_to(&server).await.unwrap_err();
+        assert!(error.contains("Unknown server key"), "{error}");
+    }
+
+    #[test]
+    fn unreadable_known_hosts_is_not_classified_as_unknown() {
+        assert_eq!(
+            classify_host_key(Err(russh::keys::Error::NoHomeDir)),
+            HostKeyStatus::Unreadable
+        );
+        let known_hosts = TestFile::new();
+        known_hosts.write("server.example ssh-ed25519 not-base64!!\n");
+        let key =
+            fixture_key("AAAAC3NzaC1lZDI1NTE5AAAAIJdD7y3aLq454yWBdwLWbieU1ebz9/cu7/QEXn9OIeZJ");
+        let fingerprint = key.fingerprint(russh::keys::HashAlg::Sha256).to_string();
+        let error =
+            trust_host_key_in(&known_hosts.0, "server.example", 22, &key, &fingerprint).unwrap_err();
+        assert!(error.contains("cannot be read"), "{error}");
     }
 }
