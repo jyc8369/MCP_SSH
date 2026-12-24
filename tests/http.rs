@@ -85,7 +85,8 @@ async fn open_mcp_session(client: &reqwest::Client, addr: &str) -> String {
     assert_eq!(resp.status(), 200);
     let session = resp.headers().get("mcp-session-id").expect("session id header").to_str().unwrap().to_owned();
     let init = rpc_body(&resp.text().await.unwrap());
-    assert!(init["result"]["serverInfo"]["name"].is_string(), "initialize result: {init}");
+    assert_eq!(init["result"]["serverInfo"]["name"], "ssh-mcp", "initialize result: {init}");
+    assert_eq!(init["result"]["serverInfo"]["version"], env!("CARGO_PKG_VERSION"), "initialize result: {init}");
     let note = post(client, addr, Some(&session), &json!({"jsonrpc":"2.0","method":"notifications/initialized"})).send().await.unwrap();
     assert!(note.status().is_success(), "initialized notification: {}", note.status());
     session

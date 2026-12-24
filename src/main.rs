@@ -1731,7 +1731,7 @@ fn truncate(text: &str) -> String {
 impl ServerHandler for SshServer {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
-            .with_server_info(Implementation::from_build_env())
+            .with_server_info(Implementation::new(env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION")))
             .with_instructions("The host registry is reloaded from host.json on every list_servers and open_session call, so edits apply without restarting this MCP process. A running SSH session keeps its established connection and credentials; close it and open a new session to apply host changes to that session. If host.json is temporarily invalid, reload returns an error and keeps the last valid registry. If any SSH tool fails, call debug to retrieve the last failure timestamp and detailed error; debug also records nonzero remote command exits. Call list_servers to identify a host, then open_session and reuse its session_id in send_command. For one-shot commands inside a Proxmox container, use `pct exec <CTID> -- <command>` with send_command isolated=true. Do not use interactive `pct enter` with send_command. isolated=true closes stdin and returns output and exit code without persisting shell changes. Use isolated=false when cd or exported variables must persist. Close sessions with close_session when done. If open_session fails with Unknown server key, ask the user to verify the fingerprint out-of-band, then call trust_host_key.")
     }
 }
