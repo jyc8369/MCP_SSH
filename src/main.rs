@@ -106,23 +106,6 @@ struct RegisteredServer {
     description: Option<String>,
 }
 
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum HostFile {
-    Servers(Vec<RegisteredServer>),
-    Wrapped { hosts: Vec<RegisteredServer> },
-    Single(RegisteredServer),
-}
-
-impl HostFile {
-    fn into_servers(self) -> Vec<RegisteredServer> {
-        match self {
-            Self::Servers(servers) | Self::Wrapped { hosts: servers } => servers,
-            Self::Single(server) => vec![server],
-        }
-    }
-}
-
 #[derive(Clone, Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum Authentication {
@@ -456,7 +439,7 @@ impl SshServer {
         self.capture_failure("list_servers", None, None, async {
             self.reload_registry().await.map_err(|error| {
                 McpError::internal_error(
-                    format!("failed to reload SSH host configuration: {error}"),
+                    format!("failed to reload SSH host configuration: {error:#}"),
                     None,
                 )
             })?;
@@ -525,7 +508,7 @@ impl SshServer {
         self.capture_failure("open_session", Some(&input.server), None, async {
             self.reload_registry().await.map_err(|error| {
                 McpError::internal_error(
-                    format!("failed to reload SSH host configuration: {error}"),
+                    format!("failed to reload SSH host configuration: {error:#}"),
                     None,
                 )
             })?;
@@ -606,7 +589,7 @@ impl SshServer {
     ) -> Result<CallToolResult, McpError> {
         self.reload_registry().await.map_err(|error| {
             McpError::internal_error(
-                format!("failed to reload SSH host configuration: {error}"),
+                format!("failed to reload SSH host configuration: {error:#}"),
                 None,
             )
         })?;
@@ -1452,9 +1435,61 @@ fn load_registry(path: &std::path::Path) -> Result<HashMap<String, RegisteredSer
     check_registry_permissions(path)?;
     let raw = std::fs::read_to_string(path)
         .with_context(|| format!("failed to read {}", path.display()))?;
-    let entries: HostFile = serde_json::from_str(&raw)
-        .with_context(|| format!("invalid JSON in {}", path.display()))?;
-    validate_registry(entries.into_servers())
+    let entries = parse_registry(&raw).with_context(|| format!("invalid {}", path.display()))?;
+    validate_registry(entries)
+}
+
+/// Reads the registry text: a single host object, an array of hosts, or an object with a
+/// `hosts` array. Errors name the entry and the field but never repeat a value from the file,
+/// because the file holds credentials.
+fn parse_registry(raw: &str) -> Result<Vec<RegisteredServer>> {
+    let value: serde_json::Value = serde_json::from_str(raw).context("not valid JSON")?;
+    let entries = match value {
+        serde_json::Value::Array(entries) => entries,
+        serde_json::Value::Object(mut object) if object.contains_key("hosts") => {
+            match object.remove("hosts") {
+                Some(serde_json::Value::Array(entries)) => entries,
+                _ => anyhow::bail!("\"hosts\" must be an array of host objects"),
+            }
+        }
+        value @ serde_json::Value::Object(_) => vec![value],
+        _ => anyhow::bail!("expected a host object, an array of hosts or an object with \"hosts\""),
+    };
+    entries
+        .into_iter()
+        .enumerate()
+        .map(|(index, entry)| {
+            let name = entry
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .map(|name| format!(" (\"{name}\")"))
+                .unwrap_or_default();
+            serde_json::from_value::<RegisteredServer>(entry).map_err(|error| {
+                anyhow::anyhow!(
+                    "host entry #{}{name}: {}",
+                    index + 1,
+                    without_values(&error.to_string())
+                )
+            })
+        })
+        .collect()
+}
+
+/// Drops the offending value from a serde error text such as
+/// `invalid type: string "x", expected u16`, keeping what was expected.
+fn without_values(message: &str) -> String {
+    for (start, summary) in [
+        ("invalid type: ", "wrong type"),
+        ("invalid value: ", "invalid value"),
+        ("unknown variant ", "unknown value"),
+    ] {
+        if message.starts_with(start)
+            && let Some((_, expected)) = message.split_once(", expected ")
+        {
+            return format!("{summary}, expected {expected}");
+        }
+    }
+    message.to_owned()
 }
 
 fn validate_registry(entries: Vec<RegisteredServer>) -> Result<HashMap<String, RegisteredServer>> {
@@ -2775,5 +2810,49 @@ mod tests {
             assert!(record.contains("exit code 3"), "isolated={isolated}: {record}");
             assert!(!record.contains("COMMAND_TEXT_MARKER"), "isolated={isolated}: {record}");
         }
+    }
+
+    #[test]
+    fn invalid_registry_errors_name_the_entry_and_field_without_values() {
+        let registry = TestFile::new();
+        for (text, expected, secret) in [
+            ("{", "not valid JSON", ""),
+            ("[1]", "host entry #1", ""),
+            (
+                r#"[{"name":"a","destination":"h","authentication":{"type":"password"}}]"#,
+                "host entry #1 (\"a\"): missing field `password`",
+                "",
+            ),
+            (
+                r#"[{"name":"a","destination":"h","authentication":{"type":"password","password":"x"}},
+                    {"name":"b","destination":"h","port":"PORT-SECRET-77","authentication":{"type":"password","password":"x"}}]"#,
+                "host entry #2 (\"b\")",
+                "PORT-SECRET-77",
+            ),
+            (
+                r#"{"hosts":[{"name":"c","destination":"h","authentication":{"type":"token-SECRET-88"}}]}"#,
+                "host entry #1 (\"c\")",
+                "token-SECRET-88",
+            ),
+            (
+                r#"{"name":"d","destination":"h","authentication":{"type":"password","password":123456}}"#,
+                "host entry #1 (\"d\")",
+                "123456",
+            ),
+            (r#"{"hosts":"nope"}"#, "must be an array", ""),
+        ] {
+            registry.write(text);
+            let error = format!("{:#}", load_registry(&registry.0).unwrap_err());
+            assert!(error.contains(expected), "{error}");
+            if !secret.is_empty() {
+                assert!(!error.contains(secret), "value leaked: {error}");
+            }
+        }
+    }
+
+    #[test]
+    fn example_registry_loads() {
+        let entries = parse_registry(include_str!("../host.example.json")).unwrap();
+        assert!(validate_registry(entries).is_ok());
     }
 }
