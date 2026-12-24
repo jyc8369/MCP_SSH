@@ -32,9 +32,14 @@ use tokio::{
 use uuid::Uuid;
 
 mod http;
+#[cfg(test)]
+#[path = "../tests/support/mod.rs"]
+mod support;
 
 const MAX_OUTPUT_BYTES: usize = 64 * 1024;
 const MAX_BUFFER_BYTES: usize = MAX_OUTPUT_BYTES * 2;
+const READY_PREFIX: &str = "__LITE_SSH_READY_";
+const COMMAND_PREFIX: &str = "__LITE_SSH_CMD_";
 const DEFAULT_COMMAND_TIMEOUT_SECS: u64 = 30;
 const MAX_COMMAND_TIMEOUT_SECS: u64 = 300;
 const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 1800;
@@ -509,34 +514,15 @@ impl SshServer {
                     server.port,
                     &server.authentication,
                     self.connect_timeout_secs,
+                    known_hosts_path(),
                 ),
             )
             .await
             .map_err(|_| McpError::internal_error("SSH connection timed out", None))?
             .map_err(|error| McpError::internal_error(error, None))?;
 
-            let ready_marker = format!("__LITE_SSH_READY_{}__", Uuid::new_v4().simple());
-            channel
-                .write_all(
-                    format!("export TERM=dumb; PS1=; PROMPT=; stty -echo 2>/dev/null; printf '\\n{ready_marker}\\n'\n")
-                        .as_bytes(),
-                )
-                .await
-                .map_err(|e| {
-                    McpError::internal_error(
-                        format!("could not initialize remote shell: {e}"),
-                        None,
-                    )
-                })?;
-            channel.flush().await.map_err(|e| {
-                McpError::internal_error(
-                    format!("could not initialize remote shell: {e}"),
-                    None,
-                )
-            })?;
-            let _ = read_until_token(
+            start_shell(
                 &mut channel,
-                ready_marker.as_bytes(),
                 Duration::from_secs(self.connect_timeout_secs + 5),
             )
             .await
@@ -593,7 +579,7 @@ impl SshServer {
                 .map_or(server.destination.as_str(), |(_, host)| host)
                 .to_owned();
             validate_host(&destination).map_err(|e| McpError::invalid_params(e, None))?;
-            let known_hosts_path = home_dir().join(".ssh").join("known_hosts");
+            let known_hosts_path = known_hosts_path();
             let observed = Arc::new(Mutex::new(None));
             let config = client_config(self.connect_timeout_secs);
             let handle = timeout(
@@ -785,6 +771,7 @@ async fn connect_server(
     port: u16,
     authentication: &Authentication,
     connect_timeout_secs: u64,
+    known_hosts_path: PathBuf,
 ) -> std::result::Result<
     (
         client::Handle<HostKeyChecker>,
@@ -792,7 +779,6 @@ async fn connect_server(
     ),
     String,
 > {
-    let known_hosts_path = home_dir().join(".ssh").join("known_hosts");
     if !known_hosts_path.exists() {
         return Err(format!(
             "known_hosts file not found at {}; add and verify the server key first",
@@ -865,6 +851,29 @@ async fn connect_server(
     Ok((handle, channel.into_stream()))
 }
 
+/// Prepares a freshly started remote shell and returns once it has run the setup line, so the
+/// first command can be sent at once. The marker is assembled by the remote shell and the typed
+/// line never contains it whole, so the terminal echo of that line cannot be mistaken for it.
+async fn start_shell(
+    channel: &mut (impl AsyncRead + tokio::io::AsyncWrite + Unpin),
+    wait: Duration,
+) -> std::result::Result<(), String> {
+    let id = Uuid::new_v4().simple().to_string();
+    let setup = format!(
+        "export TERM=dumb; PS1=; PROMPT=; stty -echo 2>/dev/null; printf '\\n%s%s\\n' {READY_PREFIX} {id}__\n"
+    );
+    async {
+        channel.write_all(setup.as_bytes()).await?;
+        channel.flush().await
+    }
+    .await
+    .map_err(|e| format!("could not initialize remote shell: {e}"))?;
+    let ready = format!("{READY_PREFIX}{id}__");
+    read_until_marker(channel, ready.as_bytes(), false, wait)
+        .await
+        .map(|_| ())
+}
+
 async fn run_session<H: Handler<Error = russh::Error>>(
     ssh_handle: client::Handle<H>,
     channel: impl AsyncRead + tokio::io::AsyncWrite + Unpin,
@@ -872,6 +881,13 @@ async fn run_session<H: Handler<Error = russh::Error>>(
 ) {
     let _keep_ssh_alive = ssh_handle;
     run_commands(channel, command_rx).await;
+}
+
+/// The shell command that prints the end marker followed by the exit status of the command
+/// before it. The marker is assembled by the shell, so the terminal echo of this text never
+/// contains it whole.
+fn end_marker_command(id: &str) -> String {
+    format!("printf '\\n%s%s:%s\\n' {COMMAND_PREFIX} {id}__ \"$?\"")
 }
 
 /// Runs queued commands one at a time on an already initialized remote shell.
@@ -888,14 +904,15 @@ async fn run_commands(
                 isolated,
                 reply,
             } => {
-                let marker = format!("__LITE_SSH_CMD_{}__", Uuid::new_v4().simple());
+                let id = Uuid::new_v4().simple().to_string();
+                let marker = format!("{COMMAND_PREFIX}{id}__");
                 let command_input = if isolated {
-                    isolated_command_script(&command, &marker)
+                    isolated_command_script(&command, &id)
                 } else {
                     // The command group runs in the current shell, so cd and exports persist.
                     // Its stdin is /dev/null so a command that reads input cannot consume the
                     // framing line that follows it.
-                    format!("{{ {command}\n}} </dev/null\nprintf '\\n{marker}:%s\\n' \"$?\"\n")
+                    format!("{{ {command}\n}} </dev/null\n{}\n", end_marker_command(&id))
                 };
                 let result = async {
                     channel
@@ -906,24 +923,16 @@ async fn run_commands(
                         .flush()
                         .await
                         .map_err(|e| format!("failed to flush command: {e}"))?;
-                    let (output, status) = read_until_token_with_suffix(
+                    let (output, exit_code) = read_until_marker(
                         &mut channel,
                         marker.as_bytes(),
+                        true,
                         Duration::from_secs(timeout_secs),
                     )
                     .await?;
-                    let exit_code = status
-                        .trim_start_matches(':')
-                        .trim()
-                        .parse::<i32>()
-                        .map_err(|_| {
-                            format!(
-                                "remote shell returned an invalid exit status marker: {status:?}"
-                            )
-                        })?;
                     Ok((
                         strip_terminal_controls(&String::from_utf8_lossy(&output)),
-                        exit_code,
+                        exit_code.unwrap_or(-1),
                     ))
                 }
                 .await;
@@ -941,7 +950,7 @@ async fn run_commands(
     let _ = channel.shutdown().await;
 }
 
-fn isolated_command_script(command: &str, marker: &str) -> String {
+fn isolated_command_script(command: &str, id: &str) -> String {
     let suffix = Uuid::new_v4().simple().to_string().to_uppercase();
     let output_var = format!("__LITE_SSH_OUTPUT_{suffix}");
     let pid_var = format!("__LITE_SSH_PID_{suffix}");
@@ -956,55 +965,119 @@ fn isolated_command_script(command: &str, marker: &str) -> String {
          case \"${{{result_var}}}\" in ''|*[!0-9]*) {result_var}=125 ;; esac\n\
          cat \"${{{output_var}}}\"\n\
          rm -f \"${{{output_var}}}\"\n\
-         printf '\\n{marker}:%s\\n' \"${{{result_var}}}\"\n\
+         printf '\\n%s%s:%s\\n' {COMMAND_PREFIX} {id}__ \"${{{result_var}}}\"\n\
          else\n\
-         printf '\\n{marker}:125\\n'\n\
+         printf '\\n%s%s:125\\n' {COMMAND_PREFIX} {id}__\n\
          fi\n"
     )
 }
 
-async fn read_until_token<R: AsyncRead + Unpin>(
-    reader: &mut R,
-    token: &[u8],
-    wait: Duration,
-) -> std::result::Result<Vec<u8>, String> {
-    read_until_token_inner(reader, token, wait)
-        .await
-        .map(|(output, _)| output)
+/// Result of looking for a complete marker line in a buffer.
+#[derive(Debug, PartialEq, Eq)]
+enum MarkerScan {
+    /// The marker line starts at `start` and the next line begins at `end`.
+    Found {
+        start: usize,
+        end: usize,
+        status: Option<i32>,
+    },
+    /// The marker may still arrive; its text starts at this offset.
+    Pending(usize),
+    Absent,
 }
 
-async fn read_until_token_with_suffix<R: AsyncRead + Unpin>(
-    reader: &mut R,
-    token: &[u8],
-    wait: Duration,
-) -> std::result::Result<(Vec<u8>, String), String> {
-    read_until_token_inner(reader, token, wait).await
+/// Finds `marker` followed by a newline (`\n` or `\r\n`), or with `with_status` by `:<digits>`
+/// and a newline. Any other occurrence of the marker, such as inside echoed text, is skipped.
+fn scan_marker(buffer: &[u8], marker: &[u8], with_status: bool) -> MarkerScan {
+    let mut from = 0;
+    while let Some(offset) = find_subslice(&buffer[from..], marker) {
+        let start = from + offset;
+        let after = start + marker.len();
+        match match_marker_tail(&buffer[after..], with_status) {
+            MarkerTail::Complete { len, status } => {
+                return MarkerScan::Found {
+                    start,
+                    end: after + len,
+                    status,
+                };
+            }
+            MarkerTail::Incomplete => return MarkerScan::Pending(start),
+            MarkerTail::Mismatch => from = start + 1,
+        }
+    }
+    MarkerScan::Absent
 }
 
-async fn read_until_token_inner<R: AsyncRead + Unpin>(
+enum MarkerTail {
+    Complete { len: usize, status: Option<i32> },
+    Incomplete,
+    Mismatch,
+}
+
+fn match_marker_tail(tail: &[u8], with_status: bool) -> MarkerTail {
+    let mut at = 0;
+    let mut status = None;
+    if with_status {
+        match tail.first() {
+            None => return MarkerTail::Incomplete,
+            Some(b':') => at = 1,
+            Some(_) => return MarkerTail::Mismatch,
+        }
+        let digits = tail[at..].iter().take_while(|b| b.is_ascii_digit()).count();
+        if digits == 0 {
+            return if at >= tail.len() {
+                MarkerTail::Incomplete
+            } else {
+                MarkerTail::Mismatch
+            };
+        }
+        status = std::str::from_utf8(&tail[at..at + digits])
+            .ok()
+            .and_then(|digits| digits.parse::<i32>().ok());
+        if status.is_none() {
+            return MarkerTail::Mismatch;
+        }
+        at += digits;
+    }
+    if tail.get(at) == Some(&b'\r') {
+        at += 1;
+    }
+    match tail.get(at) {
+        Some(b'\n') => MarkerTail::Complete {
+            len: at + 1,
+            status,
+        },
+        None => MarkerTail::Incomplete,
+        Some(_) => MarkerTail::Mismatch,
+    }
+}
+
+/// Reads until the marker line is complete; returns the bytes before it and its exit status.
+async fn read_until_marker<R: AsyncRead + Unpin>(
     reader: &mut R,
-    token: &[u8],
+    marker: &[u8],
+    with_status: bool,
     wait: Duration,
-) -> std::result::Result<(Vec<u8>, String), String> {
+) -> std::result::Result<(Vec<u8>, Option<i32>), String> {
+    const TIMED_OUT: &str =
+        "command timed out; SSH session closed to prevent late output mixing with the next command";
     let deadline = tokio::time::Instant::now() + wait;
     let mut collected = Vec::new();
     let mut chunk = [0_u8; 4096];
     loop {
-        if let Some(index) = find_subslice(&collected, token) {
-            let after = index + token.len();
-            if let Some(newline) = collected[after..].iter().position(|b| *b == b'\n') {
-                let output = collected[..index].to_vec();
-                let suffix =
-                    String::from_utf8_lossy(&collected[after..after + newline]).to_string();
-                return Ok((output, suffix));
-            }
+        if let MarkerScan::Found { start, status, .. } =
+            scan_marker(&collected, marker, with_status)
+        {
+            collected.truncate(start);
+            return Ok((collected, status));
         }
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
-            return Err("command timed out; SSH session closed to prevent late output mixing with the next command".into());
+            return Err(TIMED_OUT.into());
         }
-        let read = timeout(remaining, reader.read(&mut chunk)).await
-            .map_err(|_| "command timed out; SSH session closed to prevent late output mixing with the next command".to_owned())?
+        let read = timeout(remaining, reader.read(&mut chunk))
+            .await
+            .map_err(|_| TIMED_OUT.to_owned())?
             .map_err(|e| format!("failed to read SSH channel: {e}"))?;
         if read == 0 {
             return Err("remote shell closed the SSH channel".into());
@@ -1134,6 +1207,10 @@ fn validate_registry(entries: Vec<RegisteredServer>) -> Result<HashMap<String, R
         }
     }
     Ok(servers)
+}
+
+fn known_hosts_path() -> PathBuf {
+    home_dir().join(".ssh").join("known_hosts")
 }
 
 fn home_dir() -> PathBuf {
@@ -1850,5 +1927,125 @@ mod tests {
             .await;
         assert!(result.is_err());
         assert!(server.sessions.0.lock().await.get("s1").is_none());
+    }
+
+    use support::{FakeSsh, Options, Shell};
+
+    /// A persistent shell on the in-process server, started the way open_session starts it.
+    struct Live {
+        _server: FakeSsh,
+        tx: mpsc::UnboundedSender<SessionCommand>,
+    }
+
+    async fn open_live(options: Options) -> (Live, Duration) {
+        let server = FakeSsh::start(options).await;
+        server.trust_host_key();
+        let started = std::time::Instant::now();
+        let (handle, mut channel) = connect_server(
+            "127.0.0.1",
+            "tester",
+            server.addr.port(),
+            &Authentication::Password {
+                password: "x".into(),
+            },
+            5,
+            server.home.join(".ssh/known_hosts"),
+        )
+        .await
+        .expect("connect");
+        start_shell(&mut channel, Duration::from_secs(20))
+            .await
+            .expect("shell becomes ready");
+        let opened_in = started.elapsed();
+        let (tx, rx) = mpsc::unbounded_channel();
+        tokio::spawn(run_session(handle, channel, rx));
+        (Live { _server: server, tx }, opened_in)
+    }
+
+    impl Live {
+        async fn run(&self, command: &str) -> (String, i32) {
+            run_one(&self.tx, command, 20, false)
+                .await
+                .unwrap_or_else(|error| panic!("{command}: {error}"))
+        }
+    }
+
+    #[test]
+    fn marker_is_found_only_as_a_complete_line() {
+        let marker = b"__M_abc__";
+        // The echo of a typed line never has the marker whole; a partial or malformed one is skipped.
+        assert_eq!(
+            scan_marker(b"printf '%s' __M_ abc__\r\n", marker, false),
+            MarkerScan::Absent
+        );
+        assert_eq!(
+            scan_marker(b"out\r\n__M_abc__:%s\n' \"$?\"\r\n", marker, true),
+            MarkerScan::Absent
+        );
+        assert_eq!(scan_marker(b"out\n__M_abc__:1", marker, true), MarkerScan::Pending(4));
+        assert_eq!(scan_marker(b"out\n__M_abc__:", marker, true), MarkerScan::Pending(4));
+        assert_eq!(scan_marker(b"out\n__M_abc__", marker, false), MarkerScan::Pending(4));
+        assert_eq!(
+            scan_marker(b"out\r\n__M_abc__:17\r\nrest", marker, true),
+            MarkerScan::Found {
+                start: 5,
+                end: 19,
+                status: Some(17)
+            }
+        );
+        assert_eq!(
+            scan_marker(b"x __M_abc__:%s\n__M_abc__:0\n", marker, true),
+            MarkerScan::Found {
+                start: 15,
+                end: 27,
+                status: Some(0)
+            }
+        );
+        assert_eq!(
+            scan_marker(b"__M_abc__\r\n", marker, false),
+            MarkerScan::Found {
+                start: 0,
+                end: 11,
+                status: None
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn open_waits_for_a_slow_profile_and_the_first_command_works_at_once() {
+        for shell in [Shell::Bash, Shell::Dash] {
+            let (live, opened_in) = open_live(Options {
+                shell,
+                profile: "sleep 3".into(),
+                ..Options::default()
+            })
+            .await;
+            assert!(
+                opened_in >= Duration::from_secs(3),
+                "{shell:?} opened after {opened_in:?}, before its profile finished"
+            );
+            let (output, code) = live.run("echo first").await;
+            assert!(output.contains("first"), "{shell:?}: {output:?}");
+            assert_eq!(code, 0, "{shell:?}");
+            let (output, code) = live.run("echo second; false").await;
+            assert!(output.contains("second"), "{shell:?}: {output:?}");
+            assert_eq!(code, 1, "{shell:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn first_commands_are_clean_on_a_fast_shell() {
+        for shell in [Shell::Bash, Shell::Dash] {
+            let (live, _) = open_live(Options {
+                shell,
+                ..Options::default()
+            })
+            .await;
+            for round in 0..8 {
+                let (output, code) = live.run(&format!("echo n{round}")).await;
+                assert!(output.contains(&format!("n{round}")), "{shell:?}: {output:?}");
+                assert_eq!(code, 0, "{shell:?}");
+            }
+        }
     }
 }
