@@ -919,7 +919,7 @@ async fn start_shell(
 ) -> std::result::Result<(), String> {
     let id = Uuid::new_v4().simple().to_string();
     let setup = format!(
-        "export TERM=dumb; PS1=; PROMPT=; \
+        "export TERM=dumb; PS1=; PS2=; PROMPT=; unset PROMPT_COMMAND; set +m; \
          if [ -n \"$BASH_VERSION\" ]; then set +o emacs +o vi +H; elif [ -n \"$ZSH_VERSION\" ]; then unsetopt zle banghist; fi; \
          stty -echo 2>/dev/null; printf '\\n%s%s\\n' {READY_PREFIX} {id}__\n"
     );
@@ -1019,7 +1019,12 @@ async fn run_commands(
                     .map_err(|e| CommandError::fatal(format!("failed to send command: {e}")))?;
                     let (output, exit_code) =
                         read_until_marker(&mut channel, marker.as_bytes(), true, deadline).await?;
-                    Ok((output.into_text(), exit_code.unwrap_or(-1)))
+                    // The framing printed a line break before the marker; it is not output.
+                    let mut text = output.into_text();
+                    if text.ends_with('\n') {
+                        text.pop();
+                    }
+                    Ok((text, exit_code.unwrap_or(-1)))
                 }
                 .await;
                 let ends_session = result.as_ref().err().is_some_and(|e| e.ends_session);
@@ -1476,10 +1481,46 @@ fn clean_output(bytes: &[u8], start_cut: bool) -> String {
     strip_terminal_controls(&text)
 }
 
+/// Removes terminal escape sequences, line-ending CRs and other control characters.
 fn strip_terminal_controls(text: &str) -> String {
-    text.chars()
-        .filter(|c| *c == '\n' || *c == '\r' || *c == '\t' || !c.is_control())
-        .collect()
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\x1b' => skip_escape_sequence(&mut chars),
+            '\r' if chars.peek() == Some(&'\n') => {}
+            '\n' | '\r' | '\t' => out.push(c),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Consumes the rest of an escape sequence after its ESC: CSI, OSC and other string sequences, or
+/// a short sequence with intermediate bytes.
+fn skip_escape_sequence(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
+    match chars.next() {
+        Some('[') => {
+            for c in chars.by_ref() {
+                if ('\u{40}'..='\u{7e}').contains(&c) {
+                    break;
+                }
+            }
+        }
+        Some(']' | 'P' | 'X' | '^' | '_') => {
+            while let Some(c) = chars.next() {
+                if c == '\x07' || (c == '\x1b' && chars.next_if_eq(&'\\').is_some()) {
+                    break;
+                }
+            }
+        }
+        Some('\u{20}'..='\u{2f}') => {
+            while chars.next_if(|c| ('\u{20}'..='\u{2f}').contains(c)).is_some() {}
+            chars.next();
+        }
+        _ => {}
+    }
 }
 
 fn truncate(text: &str) -> String {
@@ -2208,11 +2249,9 @@ mod tests {
                 "{shell:?} opened after {opened_in:?}, before its profile finished"
             );
             let (output, code) = live.run("echo first").await;
-            assert!(output.contains("first"), "{shell:?}: {output:?}");
-            assert_eq!(code, 0, "{shell:?}");
+            assert_eq!((output.as_str(), code), ("first\n", 0), "{shell:?}");
             let (output, code) = live.run("echo second; false").await;
-            assert!(output.contains("second"), "{shell:?}: {output:?}");
-            assert_eq!(code, 1, "{shell:?}");
+            assert_eq!((output.as_str(), code), ("second\n", 1), "{shell:?}");
         }
     }
 
@@ -2226,8 +2265,11 @@ mod tests {
             .await;
             for round in 0..8 {
                 let (output, code) = live.run(&format!("echo n{round}")).await;
-                assert!(output.contains(&format!("n{round}")), "{shell:?}: {output:?}");
-                assert_eq!(code, 0, "{shell:?}");
+                assert_eq!(
+                    (output.as_str(), code),
+                    (format!("n{round}\n").as_str(), 0),
+                    "{shell:?}"
+                );
             }
         }
     }
@@ -2292,7 +2334,7 @@ mod tests {
         let (output, code) = live.run("seq 1 60000").await;
         assert_eq!(code, 0);
         let first = output.lines().next().unwrap();
-        assert_eq!(first.trim_start_matches("> ").trim(), "1");
+        assert_eq!(first, "1");
         assert!(output.contains("bytes omitted"), "no notice in {} bytes", output.len());
         assert!(output.trim_end().ends_with("60000"), "tail is {:?}", &output[output.len() - 20..]);
         assert!(output.len() < MAX_OUTPUT_BYTES + 100);
@@ -2402,13 +2444,13 @@ mod tests {
         assert_eq!(code, 0);
         let home = live.server.home.display().to_string();
         assert_eq!(
-            output.trim_end().lines().collect::<Vec<_>>(),
+            output.lines().collect::<Vec<_>>(),
             [home.as_str(), "yes unset", "notty"]
         );
         // The isolated command changed nothing in the persistent shell.
         live.isolated("cd /; export PERSISTENT_ONLY=changed").await;
         let (output, _) = live.run("pwd; echo $PERSISTENT_ONLY").await;
-        assert_eq!(output.trim_end().lines().collect::<Vec<_>>(), ["/tmp", "1"]);
+        assert_eq!(output.lines().collect::<Vec<_>>(), ["/tmp", "1"]);
     }
 
     #[tokio::test]
@@ -2459,5 +2501,42 @@ mod tests {
         assert!(error.message.contains("refused another channel"), "{error}");
         assert!(!error.ends_session);
         assert!(live.run("echo hi").await.0.contains("hi"));
+    }
+
+    #[test]
+    fn terminal_escapes_and_crlf_are_removed() {
+        assert_eq!(
+            strip_terminal_controls("\x1b[31mred\x1b[0m\r\nnext\x1b]0;title\x07 \x1b(Bdone\x07\r\n"),
+            "red\nnext done\n"
+        );
+        assert_eq!(strip_terminal_controls("a\x1b[?2004hb\x1b[1;32;40mc"), "abc");
+        assert_eq!(strip_terminal_controls("tab\there\rlone"), "tab\there\rlone");
+    }
+
+    #[tokio::test]
+    async fn results_have_no_prompt_job_or_color_noise() {
+        for shell in [Shell::Bash, Shell::Dash] {
+            let (live, _) = open_live(Options {
+                shell,
+                profile: "PROMPT_COMMAND='echo prompt-command-ran'".into(),
+                ..Options::default()
+            })
+            .await;
+            // A continuation prompt must not show up either.
+            let (output, code) = live.run("echo 'a\\\nb'").await;
+            assert_eq!(code, 0, "{shell:?}");
+            assert_eq!(output, "a\\\nb\n", "{shell:?}");
+            let (output, _) = live.run("printf '\\033[31mred\\033[0m\\n'").await;
+            assert_eq!(output, "red\n", "{shell:?}");
+            // A finished background job leaves no "Done" notice in the next result.
+            live.run("(sleep 0.1; exit 3) &").await;
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let (output, code) = live.run("true").await;
+            assert_eq!((output.as_str(), code), ("", 0), "{shell:?}");
+            let (output, _) = live.run("printf 'no newline'").await;
+            assert_eq!(output, "no newline", "{shell:?}");
+            let (output, _) = live.run("printf 'x\\n\\n'").await;
+            assert_eq!(output, "x\n\n", "{shell:?}");
+        }
     }
 }
