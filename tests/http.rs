@@ -7,11 +7,15 @@ use std::{fs, io::Write, net::TcpListener, path::{Path, PathBuf}, process::{Comm
 const BIN: &str = env!("CARGO_BIN_EXE_ssh-mcp");
 const TOOLS: [&str; 6] = ["close_session", "debug", "list_servers", "open_session", "send_command", "trust_host_key"];
 
-fn scratch(name: &str) -> PathBuf {
+/// A scratch directory that is removed when it goes out of scope.
+struct Scratch(PathBuf);
+impl Drop for Scratch { fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); } }
+
+fn scratch(name: &str) -> Scratch {
     let dir = std::env::temp_dir().join(format!("ssh-mcp-it-{}-{name}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
-    dir
+    Scratch(dir)
 }
 
 /// Fake settings pointing at one fake host in the scratch directory. The host is only listed,
@@ -36,22 +40,22 @@ fn free_addr() -> String {
     addr
 }
 
-struct Server { child: std::process::Child, addr: String }
+struct Server { child: std::process::Child, addr: String, dir: Scratch }
 impl Drop for Server { fn drop(&mut self) { let _ = self.child.kill(); let _ = self.child.wait(); } }
 
-async fn start_server(name: &str) -> (Server, PathBuf) {
+async fn start_server(name: &str) -> Server {
     let dir = scratch(name);
-    let settings = settings_file(&dir);
+    let settings = settings_file(&dir.0);
     let addr = free_addr();
     let child = Command::new(BIN)
         .args(["--http", &addr])
         .env("SSH_SETTINGS_FILE", &settings)
         .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped())
         .spawn().unwrap();
-    let server = Server { child, addr };
+    let server = Server { child, addr, dir };
     let client = reqwest::Client::new();
     for _ in 0..100 {
-        if client.get(format!("http://{}/healthz", server.addr)).send().await.is_ok() { return (server, dir); }
+        if client.get(format!("http://{}/healthz", server.addr)).send().await.is_ok() { return server; }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     panic!("server did not start");
@@ -126,7 +130,7 @@ fn expected_tools() -> Vec<String> {
 
 #[tokio::test]
 async fn sessions_and_debug_record_are_shared_across_clients() {
-    let (server, _dir) = start_server("shared").await;
+    let server = start_server("shared").await;
     let client = reqwest::Client::new();
     let a = open_mcp_session(&client, &server.addr).await;
     let b = open_mcp_session(&client, &server.addr).await;
@@ -164,14 +168,14 @@ async fn sessions_and_debug_record_are_shared_across_clients() {
 
 #[tokio::test]
 async fn http_initialize_and_tools_list_without_authorization() {
-    let (server, _dir) = start_server("init").await;
+    let server = start_server("init").await;
     let (_session, names) = handshake(&server.addr).await;
     assert_eq!(names, expected_tools());
 }
 
 #[tokio::test]
 async fn each_client_gets_its_own_session() {
-    let (server, _dir) = start_server("sessions").await;
+    let server = start_server("sessions").await;
     let (s1, _) = handshake(&server.addr).await;
     let (s2, _) = handshake(&server.addr).await;
     assert_ne!(s1, s2);
@@ -179,7 +183,7 @@ async fn each_client_gets_its_own_session() {
 
 #[tokio::test]
 async fn healthz_is_ok() {
-    let (server, _dir) = start_server("healthz").await;
+    let server = start_server("healthz").await;
     let resp = reqwest::get(format!("http://{}/healthz", server.addr)).await.unwrap();
     assert_eq!(resp.status(), 200);
     assert_eq!(resp.text().await.unwrap(), "ok");
@@ -203,7 +207,7 @@ fn help_describes_both_modes() {
 #[test]
 fn stdio_mode_lists_same_tools() {
     let dir = scratch("stdio");
-    let settings = settings_file(&dir);
+    let settings = settings_file(&dir.0);
     let mut child = Command::new(BIN)
         .env("SSH_SETTINGS_FILE", &settings)
         .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null())
@@ -225,9 +229,9 @@ fn stdio_mode_lists_same_tools() {
 
 #[tokio::test]
 async fn new_client_can_connect_while_the_host_file_is_invalid() {
-    let (server, dir) = start_server("badregistry").await;
+    let server = start_server("badregistry").await;
     let client = reqwest::Client::new();
-    let hosts = dir.join("hosts.json");
+    let hosts = server.dir.0.join("hosts.json");
     let valid = fs::read_to_string(&hosts).unwrap();
 
     fs::write(&hosts, "{").unwrap();
