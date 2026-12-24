@@ -2,7 +2,7 @@
 //! host registry. No SSH connection is ever opened; the only socket is 127.0.0.1.
 
 use serde_json::{Value, json};
-use std::{fs, io::Write, net::TcpListener, os::unix::fs::PermissionsExt, path::{Path, PathBuf}, process::{Command, Stdio}, time::Duration};
+use std::{fs, io::Write, net::TcpListener, path::{Path, PathBuf}, process::{Command, Stdio}, time::Duration};
 
 const BIN: &str = env!("CARGO_BIN_EXE_ssh-mcp");
 const TOOLS: [&str; 6] = ["close_session", "debug", "list_servers", "open_session", "send_command", "trust_host_key"];
@@ -19,7 +19,11 @@ fn scratch(name: &str) -> PathBuf {
 fn settings_file(dir: &Path) -> PathBuf {
     let hosts = dir.join("hosts.json");
     fs::write(&hosts, r#"[{"name":"alpha","destination":"ops@alpha.invalid","authentication":{"type":"password","password":"not-a-real-secret"}}]"#).unwrap();
-    fs::set_permissions(&hosts, fs::Permissions::from_mode(0o600)).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&hosts, fs::Permissions::from_mode(0o600)).unwrap();
+    }
     let p = dir.join("settings.json");
     fs::write(&p, r#"{"host_file":"hosts.json"}"#).unwrap();
     p

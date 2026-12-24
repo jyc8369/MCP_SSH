@@ -1,3 +1,4 @@
+#![cfg(unix)]
 //! Checks the in-process SSH server itself: a real shell on a real pty, exec without a pty, a slow
 //! login profile, a channel limit, and cleanup of the scratch HOME.
 

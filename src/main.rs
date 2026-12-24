@@ -35,7 +35,7 @@ use tokio::{
 use uuid::Uuid;
 
 mod http;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[path = "../tests/support/mod.rs"]
 mod support;
 
@@ -282,25 +282,21 @@ fn trust_host_key_in(
         return Err(format!("fingerprint mismatch: server presented {actual}"));
     }
     if !path.exists() {
-        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
         use std::{fs, fs::OpenOptions};
         let parent = path
             .parent()
             .ok_or_else(|| "known_hosts path has no parent".to_string())?;
         if !parent.exists() {
-            fs::DirBuilder::new()
-                .mode(0o700)
-                .create(parent)
-                .map_err(|e| e.to_string())?;
+            let mut directory = fs::DirBuilder::new();
+            #[cfg(unix)]
+            std::os::unix::fs::DirBuilderExt::mode(&mut directory, 0o700);
+            directory.create(parent).map_err(|e| e.to_string())?;
         }
-        drop(
-            OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(path)
-                .map_err(|e| e.to_string())?,
-        );
+        let mut file = OpenOptions::new();
+        file.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut file, 0o600);
+        drop(file.open(path).map_err(|e| e.to_string())?);
     }
     russh::keys::known_hosts::learn_known_hosts_path(host, port, key, path)
         .map_err(|e| e.to_string())?;
@@ -1730,7 +1726,8 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
+// The tests run real shells on a pty, so they are Unix only.
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::fs;

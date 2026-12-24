@@ -91,7 +91,7 @@ cargo build --release --locked
 cargo test --locked
 ```
 
-The release executable is `target\release\ssh-mcp.exe` on Windows. After building from the repository root, copy the example registry beside it:
+Linux and macOS are the tested platforms. The Unix-only code (file modes, the in-process SSH server of the tests) is gated by `cfg(unix)`, so Windows is meant to build, but a Windows build has not been tested, and the unit and pty tests only run on Unix. On Windows the release executable is `target\release\ssh-mcp.exe`. After building from the repository root, copy the example registry beside it:
 
 ```powershell
 Copy-Item .\host.example.json .\target\release\host.json
