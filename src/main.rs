@@ -2739,4 +2739,28 @@ mod tests {
         assert!(!home.join("isolated-done").exists(), "isolated command kept running");
         assert!(server.sessions.0.lock().await.get("s1").is_none());
     }
+
+    #[tokio::test]
+    async fn debug_record_of_a_failed_command_does_not_contain_the_command_text() {
+        let registry = TestFile::new();
+        registry.write(HOST_A);
+        let server = server_for(registry.0.clone());
+        let (live, _) = open_live(Options::default()).await;
+        server.sessions.0.lock().await.insert("s1".into(), live.session());
+        for isolated in [false, true] {
+            let result = server
+                .send_command(Parameters(CommandRequest {
+                    session_id: "s1".into(),
+                    command: "(exit 3) # COMMAND_TEXT_MARKER".into(),
+                    timeout_secs: Some(10),
+                    isolated,
+                }))
+                .await;
+            assert!(result.is_ok(), "isolated={isolated}: {result:?}");
+            let record = server.last_error.lock().await.clone();
+            let record = record.map(|r| r.detail).unwrap_or_default();
+            assert!(record.contains("exit code 3"), "isolated={isolated}: {record}");
+            assert!(!record.contains("COMMAND_TEXT_MARKER"), "isolated={isolated}: {record}");
+        }
+    }
 }
