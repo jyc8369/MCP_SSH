@@ -462,7 +462,7 @@ impl SshServer {
             for server in servers {
                 let mut active = 0;
                 for session in &sessions {
-                    if session.server_name == server.name {
+                    if session.server_name == server.name && !session.command_tx.is_closed() {
                         active += 1;
                     }
                 }
@@ -800,18 +800,17 @@ impl SshServer {
 
 impl SshServer {
     async fn get_session(&self, id: &str) -> Result<Arc<SessionHandle>, McpError> {
-        self.sessions
-            .0
-            .lock()
-            .await
-            .get(id)
-            .cloned()
-            .ok_or_else(|| {
-                McpError::invalid_params(
-                    "unknown or expired session_id; open a session first",
-                    None,
-                )
-            })
+        let mut sessions = self.sessions.0.lock().await;
+        // A session whose shell has ended cannot be used again.
+        if sessions.get(id).is_some_and(|s| s.command_tx.is_closed()) {
+            sessions.remove(id);
+        }
+        sessions.get(id).cloned().ok_or_else(|| {
+            McpError::invalid_params(
+                "unknown or expired session_id; open a session first",
+                None,
+            )
+        })
     }
 }
 
@@ -989,7 +988,18 @@ async fn run_commands(
     mut channel: impl AsyncRead + tokio::io::AsyncWrite + Unpin,
     mut command_rx: mpsc::UnboundedReceiver<SessionCommand>,
 ) {
-    while let Some(message) = command_rx.recv().await {
+    let mut idle_read = [0_u8; 4096];
+    loop {
+        // While no command runs, watch the channel: the end of the shell ends the session, and
+        // stray output is dropped instead of being mixed into the next result.
+        let message = tokio::select! {
+            message = command_rx.recv() => message,
+            read = channel.read(&mut idle_read) => match read {
+                Ok(0) | Err(_) => break,
+                Ok(_) => continue,
+            },
+        };
+        let Some(message) = message else { break };
         match message {
             SessionCommand::Close => break,
             SessionCommand::Run {
@@ -2538,5 +2548,61 @@ mod tests {
             let (output, _) = live.run("printf 'x\\n\\n'").await;
             assert_eq!(output, "x\n\n", "{shell:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn session_is_removed_when_the_shell_exits_during_a_command() {
+        let registry = TestFile::new();
+        registry.write(HOST_A);
+        let server = server_for(registry.0.clone());
+        let (live, _) = open_live(Options::default()).await;
+        server.sessions.0.lock().await.insert("s1".into(), live.session());
+        let call = |command: &str| {
+            server.send_command(Parameters(CommandRequest {
+                session_id: "s1".into(),
+                command: command.into(),
+                timeout_secs: Some(10),
+                isolated: false,
+            }))
+        };
+
+        let error = call("exit").await.unwrap_err();
+        assert!(error.message.contains("closed"), "{error:?}");
+        assert!(server.sessions.0.lock().await.get("s1").is_none());
+        let error = call("echo again").await.unwrap_err();
+        assert!(error.message.contains("unknown or expired"), "{error:?}");
+    }
+
+    #[tokio::test]
+    async fn session_whose_shell_died_while_idle_is_not_listed_as_active() {
+        let registry = TestFile::new();
+        registry.write(HOST_A);
+        let server = server_for(registry.0.clone());
+        let (live, _) = open_live(Options::default()).await;
+        server.sessions.0.lock().await.insert("s1".into(), live.session());
+        let listing = || async {
+            let result = server.list_servers().await.unwrap();
+            serde_json::to_string(&result).unwrap()
+        };
+        assert!(listing().await.contains("active sessions: 1"));
+
+        live.run("sh -c 'sleep 0.3; kill -9 $PPID' &").await;
+        for _ in 0..50 {
+            if live.tx.is_closed() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(listing().await.contains("active sessions: 0"));
+        let error = server
+            .send_command(Parameters(CommandRequest {
+                session_id: "s1".into(),
+                command: "echo hi".into(),
+                timeout_secs: Some(5),
+                isolated: false,
+            }))
+            .await
+            .unwrap_err();
+        assert!(error.message.contains("unknown or expired"), "{error:?}");
     }
 }
