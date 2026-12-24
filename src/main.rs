@@ -37,7 +37,8 @@ mod http;
 mod support;
 
 const MAX_OUTPUT_BYTES: usize = 64 * 1024;
-const MAX_BUFFER_BYTES: usize = MAX_OUTPUT_BYTES * 2;
+const HEAD_BYTES: usize = MAX_OUTPUT_BYTES / 2;
+const TAIL_BYTES: usize = MAX_OUTPUT_BYTES / 2;
 const COMMAND_TIMED_OUT: &str =
     "command timed out; SSH session closed to prevent late output mixing with the next command";
 const READY_PREFIX: &str = "__LITE_SSH_READY_";
@@ -711,8 +712,7 @@ impl SshServer {
                 .await;
             }
             Ok(CallToolResult::success(vec![ContentBlock::text(format!(
-                "exit_code: {exit_code}\n{}",
-                truncate(&output)
+                "exit_code: {exit_code}\n{output}"
             ))]))
         })
         .await
@@ -936,10 +936,7 @@ async fn run_commands(
                     .map_err(|e| format!("failed to send command: {e}"))?;
                     let (output, exit_code) =
                         read_until_marker(&mut channel, marker.as_bytes(), true, deadline).await?;
-                    Ok((
-                        strip_terminal_controls(&String::from_utf8_lossy(&output)),
-                        exit_code.unwrap_or(-1),
-                    ))
+                    Ok((output.into_text(), exit_code.unwrap_or(-1)))
                 }
                 .await;
                 let timed_out = result
@@ -1058,22 +1055,61 @@ fn match_marker_tail(tail: &[u8], with_status: bool) -> MarkerTail {
     }
 }
 
-/// Reads until the marker line is complete; returns the bytes before it and its exit status.
+/// Output of one command, bounded: the first and the last part are kept and the bytes between
+/// them are only counted.
+#[derive(Default)]
+struct OutputCollector {
+    head: Vec<u8>,
+    tail: Vec<u8>,
+    omitted: usize,
+}
+
+impl OutputCollector {
+    fn push(&mut self, bytes: &[u8]) {
+        let into_head = HEAD_BYTES.saturating_sub(self.head.len()).min(bytes.len());
+        self.head.extend_from_slice(&bytes[..into_head]);
+        self.tail.extend_from_slice(&bytes[into_head..]);
+        if self.tail.len() > TAIL_BYTES * 2 {
+            let drop = self.tail.len() - TAIL_BYTES;
+            self.tail.drain(..drop);
+            self.omitted += drop;
+        }
+    }
+
+    /// The kept text with a notice for the omitted bytes between head and tail.
+    fn into_text(mut self) -> String {
+        if self.tail.len() > TAIL_BYTES {
+            let drop = self.tail.len() - TAIL_BYTES;
+            self.tail.drain(..drop);
+            self.omitted += drop;
+        }
+        if self.omitted == 0 {
+            self.head.append(&mut self.tail);
+            return clean_output(&self.head, false);
+        }
+        format!(
+            "{}\n[... {} bytes omitted ...]\n{}",
+            clean_output(&self.head, false),
+            self.omitted,
+            clean_output(&self.tail, true)
+        )
+    }
+}
+
+/// Reads until the marker line is complete; returns the collected output and the exit status.
+/// Only the newest bytes are searched for the marker, so the cost is linear in the output size.
 async fn read_until_marker<R: AsyncRead + Unpin>(
     reader: &mut R,
     marker: &[u8],
     with_status: bool,
     deadline: tokio::time::Instant,
-) -> std::result::Result<(Vec<u8>, Option<i32>), String> {
-    let mut collected = Vec::new();
-    let mut chunk = [0_u8; 4096];
+) -> std::result::Result<(OutputCollector, Option<i32>), String> {
+    // A marker line is at most the marker, a colon, a status and a line break.
+    let keep = marker.len() + 16;
+    let mut output = OutputCollector::default();
+    let mut window: Vec<u8> = Vec::new();
+    let mut chunk = [0_u8; 8192];
     loop {
-        if let MarkerScan::Found { start, status, .. } =
-            scan_marker(&collected, marker, with_status)
-        {
-            collected.truncate(start);
-            return Ok((collected, status));
-        }
         let read = timeout_at(deadline, reader.read(&mut chunk))
             .await
             .map_err(|_| COMMAND_TIMED_OUT.to_owned())?
@@ -1081,10 +1117,21 @@ async fn read_until_marker<R: AsyncRead + Unpin>(
         if read == 0 {
             return Err("remote shell closed the SSH channel".into());
         }
-        collected.extend_from_slice(&chunk[..read]);
-        if collected.len() > MAX_BUFFER_BYTES {
-            let remove = collected.len() - MAX_OUTPUT_BYTES;
-            collected.drain(..remove);
+        window.extend_from_slice(&chunk[..read]);
+        match scan_marker(&window, marker, with_status) {
+            MarkerScan::Found { start, status, .. } => {
+                output.push(&window[..start]);
+                return Ok((output, status));
+            }
+            MarkerScan::Pending(start) => {
+                output.push(&window[..start]);
+                window.drain(..start);
+            }
+            MarkerScan::Absent => {
+                let settled = window.len().saturating_sub(keep);
+                output.push(&window[..settled]);
+                window.drain(..settled);
+            }
         }
     }
 }
@@ -1264,6 +1311,24 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         .windows(needle.len())
         .position(|window| window == needle)
 }
+/// Turns raw terminal bytes into text. `start_cut` and a cut at the end mean the bytes were
+/// cut out of a longer stream, so a partial UTF-8 sequence there is dropped instead of shown as
+/// a replacement character.
+fn clean_output(bytes: &[u8], start_cut: bool) -> String {
+    let mut bytes = bytes;
+    if start_cut {
+        let skip = bytes.iter().take_while(|b| (**b & 0xC0) == 0x80).count();
+        bytes = &bytes[skip.min(3)..];
+    }
+    let text = match std::str::from_utf8(bytes) {
+        Err(error) if error.error_len().is_none() => {
+            String::from_utf8_lossy(&bytes[..error.valid_up_to()]).into_owned()
+        }
+        _ => String::from_utf8_lossy(bytes).into_owned(),
+    };
+    strip_terminal_controls(&text)
+}
+
 fn strip_terminal_controls(text: &str) -> String {
     text.chars()
         .filter(|c| *c == '\n' || *c == '\r' || *c == '\t' || !c.is_control())
@@ -2065,5 +2130,51 @@ mod tests {
         let error = run_one(&tx, "echo hello", 1, false).await.unwrap_err();
         assert!(error.contains("timed out"), "unexpected error: {error}");
         assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn collector_keeps_small_output_whole() {
+        let mut output = OutputCollector::default();
+        output.push(b"hello ");
+        output.push("w\u{f6}rld\n".as_bytes());
+        assert_eq!(output.into_text(), "hello w\u{f6}rld\n");
+    }
+
+    #[test]
+    fn collector_keeps_head_and_tail_and_counts_the_rest() {
+        let mut output = OutputCollector::default();
+        let total = MAX_OUTPUT_BYTES * 5 + 123;
+        let data: Vec<u8> = (0..total).map(|i| b'a' + (i % 26) as u8).collect();
+        for part in data.chunks(1000) {
+            output.push(part);
+        }
+        let text = output.into_text();
+        let omitted = total - HEAD_BYTES - TAIL_BYTES;
+        let notice = format!("\n[... {omitted} bytes omitted ...]\n");
+        let (head, tail) = text.split_once(&notice).expect("notice between head and tail");
+        assert_eq!(head.as_bytes(), &data[..HEAD_BYTES]);
+        assert_eq!(tail.as_bytes(), &data[total - TAIL_BYTES..]);
+    }
+
+    #[test]
+    fn collector_never_shows_half_a_character_at_the_cuts() {
+        let mut output = OutputCollector::default();
+        let text = "\u{c4}".repeat(MAX_OUTPUT_BYTES);
+        output.push(text.as_bytes());
+        let rendered = output.into_text();
+        assert!(!rendered.contains('\u{fffd}'), "replacement character in output");
+        assert!(rendered.contains("bytes omitted"));
+    }
+
+    #[tokio::test]
+    async fn large_output_keeps_start_and_end_with_a_notice() {
+        let (live, _) = open_live(Options::default()).await;
+        let (output, code) = live.run("seq 1 60000").await;
+        assert_eq!(code, 0);
+        let first = output.lines().next().unwrap();
+        assert_eq!(first.trim_start_matches("> ").trim(), "1");
+        assert!(output.contains("bytes omitted"), "no notice in {} bytes", output.len());
+        assert!(output.trim_end().ends_with("60000"), "tail is {:?}", &output[output.len() - 20..]);
+        assert!(output.len() < MAX_OUTPUT_BYTES + 100);
     }
 }
