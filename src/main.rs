@@ -65,11 +65,13 @@ struct SshServer {
 }
 
 /// State shared by every `SshServer` in one process (all HTTP MCP sessions and the stdio server):
-/// the SSH session store and the last-failure record. Created once in `main`.
+/// the SSH session store, the last-failure record and the host registry. Created once in `main`.
 #[derive(Clone)]
 struct SharedState {
     sessions: SessionStore,
     last_error: Arc<Mutex<Option<ErrorRecord>>>,
+    /// The host registry; the last valid one stays active while the file is invalid.
+    servers: Arc<RwLock<HashMap<String, RegisteredServer>>>,
 }
 
 impl SharedState {
@@ -77,6 +79,7 @@ impl SharedState {
         Self {
             sessions: SessionStore(Arc::new(Mutex::new(HashMap::new()))),
             last_error: Arc::new(Mutex::new(None)),
+            servers: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 }
@@ -334,6 +337,7 @@ impl Handler for HostKeyChecker {
 }
 
 /// Process-wide configuration resolved from the settings file and environment variables.
+#[derive(Clone)]
 struct Config {
     registry_path: PathBuf,
     default_user: Option<String>,
@@ -389,22 +393,19 @@ impl Config {
 
 #[tool_router]
 impl SshServer {
-    /// Builds one handler. The session store and failure record come from `shared`, so every
-    /// handler in the process sees the same SSH sessions and `debug` record. The registry snapshot
-    /// is loaded per handler, as before, and reloaded on each list_servers/open_session call.
-    fn new(shared: &SharedState) -> Result<Self> {
-        let config = Config::load()?;
-        let servers = load_registry(&config.registry_path)?;
-
-        Ok(Self {
+    /// Builds one handler. The session store, failure record and host registry come from
+    /// `shared`, so every handler in the process sees the same SSH sessions, `debug` record and
+    /// registry. The registry is reloaded on each list_servers/open_session call.
+    fn new(shared: &SharedState, config: &Config) -> Self {
+        Self {
             tool_router: Self::tool_router(),
-            servers: Arc::new(RwLock::new(servers)),
-            registry_path: config.registry_path,
+            servers: shared.servers.clone(),
+            registry_path: config.registry_path.clone(),
             sessions: shared.sessions.clone(),
             last_error: shared.last_error.clone(),
-            default_user: config.default_user,
+            default_user: config.default_user.clone(),
             connect_timeout_secs: config.connect_timeout_secs,
-        })
+        }
     }
 
     async fn reload_registry(&self) -> Result<()> {
@@ -1704,16 +1705,22 @@ async fn main() -> Result<()> {
     // One shared store and one idle reaper per process. Every MCP session handler clones this state.
     let config = Config::load()?;
     let shared = SharedState::new();
+    // A registry that cannot be read now does not stop the server; list_servers and open_session
+    // report the error and a later valid file is picked up.
+    match load_registry(&config.registry_path) {
+        Ok(servers) => *shared.servers.write().await = servers,
+        Err(error) => eprintln!("ssh-mcp: host registry not loaded: {error:#}"),
+    }
     start_idle_reaper(shared.sessions.clone(), config.idle_timeout_secs);
     match cli.http {
         Some(addr) => {
             http::serve(addr, move || {
-                SshServer::new(&shared).map_err(|error| io::Error::other(format!("{error:#}")))
+                Ok::<_, io::Error>(SshServer::new(&shared, &config))
             })
             .await?
         }
         None => {
-            let service = SshServer::new(&shared)?
+            let service = SshServer::new(&shared, &config)
                 .serve(stdio())
                 .await
                 .context("failed to start stdio MCP transport")?;
@@ -1804,7 +1811,13 @@ mod tests {
 
     #[test]
     fn tool_router_includes_trust_host_key() {
-        let server = SshServer::new(&SharedState::new()).unwrap();
+        let config = Config {
+            registry_path: PathBuf::new(),
+            default_user: None,
+            connect_timeout_secs: 10,
+            idle_timeout_secs: DEFAULT_IDLE_TIMEOUT_SECS,
+        };
+        let server = SshServer::new(&SharedState::new(), &config);
         assert!(
             server
                 .tool_router
@@ -1851,7 +1864,7 @@ mod tests {
         let shared = SharedState::new();
         SshServer {
             tool_router: SshServer::tool_router(),
-            servers: Arc::new(RwLock::new(HashMap::new())),
+            servers: shared.servers,
             registry_path: path,
             sessions: shared.sessions,
             last_error: shared.last_error,

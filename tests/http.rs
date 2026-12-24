@@ -221,3 +221,20 @@ fn stdio_mode_lists_same_tools() {
     names.sort();
     assert_eq!(names, expected_tools());
 }
+
+#[tokio::test]
+async fn new_client_can_connect_while_the_host_file_is_invalid() {
+    let (server, dir) = start_server("badregistry").await;
+    let client = reqwest::Client::new();
+    let hosts = dir.join("hosts.json");
+    let valid = fs::read_to_string(&hosts).unwrap();
+
+    fs::write(&hosts, "{").unwrap();
+    let session = open_mcp_session(&client, &server.addr).await;
+    let broken = call_tool(&client, &server.addr, &session, 20, "list_servers", json!({})).await;
+    assert!(!broken["error"].is_null(), "list_servers should report the invalid file: {broken}");
+
+    fs::write(&hosts, valid).unwrap();
+    let fixed = call_tool(&client, &server.addr, &session, 21, "list_servers", json!({})).await;
+    assert!(result_text(&fixed).contains("alpha"), "list_servers after the fix: {fixed}");
+}
