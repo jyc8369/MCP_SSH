@@ -957,7 +957,7 @@ async fn start_shell(
     let id = Uuid::new_v4().simple().to_string();
     let setup = format!(
         "export TERM=dumb; PS1=; PS2=; PROMPT=; unset PROMPT_COMMAND; set +m; \
-         if [ -n \"$BASH_VERSION\" ]; then set +o emacs +o vi +H; elif [ -n \"$ZSH_VERSION\" ]; then unsetopt zle banghist; fi; \
+         if [ -n \"$BASH_VERSION\" ]; then set +o emacs +o vi +H; elif [ -n \"$ZSH_VERSION\" ]; then unsetopt zle banghist prompt_cr prompt_sp; __LITE_SSH_EVAL=eval; fi; \
          stty -echo 2>/dev/null; printf '\\n%s%s\\n' {READY_PREFIX} {id}__\n"
     );
     async {
@@ -1060,13 +1060,14 @@ fn shell_quote(text: &str) -> String {
 
 /// The one line typed into the persistent shell for a command. The command is a quoted argument
 /// of `eval` (called through `command`, so that a syntax error in the command ends only the eval
-/// and not the rest of the line in dash), so the typed text has no history expansion, no completion and no stray framing,
+/// and not the rest of the line in dash; zsh has no `command eval`, so the setup line selects the
+/// plain one there), so the typed text has no history expansion, no completion and no stray framing,
 /// and it still runs in the current shell, where cd and exports persist. Its stdin is /dev/null,
 /// so a command that reads input cannot consume the framing that follows it. A line the terminal
 /// could cut is refused: a cut line would leave the quote open and never run a partial command.
 fn persistent_line(command: &str, id: &str) -> std::result::Result<String, CommandError> {
     let line = format!(
-        "command eval {} </dev/null; {}\n",
+        "${{__LITE_SSH_EVAL:-command eval}} {} </dev/null; {}\n",
         shell_quote(command),
         end_marker_command(id)
     );
@@ -2479,7 +2480,7 @@ mod tests {
 
     #[tokio::test]
     async fn open_waits_for_a_slow_profile_and_the_first_command_works_at_once() {
-        for shell in [Shell::Bash, Shell::Dash] {
+        for shell in [Shell::Bash, Shell::Dash, Shell::Zsh] {
             let (live, opened_in) = open_live(Options {
                 shell,
                 profile: "sleep 3".into(),
@@ -2499,7 +2500,7 @@ mod tests {
 
     #[tokio::test]
     async fn first_commands_are_clean_on_a_fast_shell() {
-        for shell in [Shell::Bash, Shell::Dash] {
+        for shell in [Shell::Bash, Shell::Dash, Shell::Zsh] {
             let (live, _) = open_live(Options {
                 shell,
                 ..Options::default()
@@ -2600,8 +2601,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn awkward_commands_run_unchanged_on_bash_and_dash() {
-        for shell in [Shell::Bash, Shell::Dash] {
+    async fn awkward_commands_run_unchanged_on_bash_dash_and_zsh() {
+        for shell in [Shell::Bash, Shell::Dash, Shell::Zsh] {
             let (live, _) = open_live(Options {
                 shell,
                 ..Options::default()
@@ -2641,7 +2642,7 @@ mod tests {
 
     #[tokio::test]
     async fn long_lines_run_whole_or_are_refused_never_cut() {
-        for shell in [Shell::Bash, Shell::Dash] {
+        for shell in [Shell::Bash, Shell::Dash, Shell::Zsh] {
             let (live, _) = open_live(Options {
                 shell,
                 ..Options::default()
@@ -2822,7 +2823,7 @@ mod tests {
 
     #[tokio::test]
     async fn results_have_no_prompt_job_or_color_noise() {
-        for shell in [Shell::Bash, Shell::Dash] {
+        for shell in [Shell::Bash, Shell::Dash, Shell::Zsh] {
             let (live, _) = open_live(Options {
                 shell,
                 profile: "PROMPT_COMMAND='echo prompt-command-ran'".into(),

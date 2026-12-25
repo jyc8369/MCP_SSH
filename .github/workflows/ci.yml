@@ -13,6 +13,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+      - name: Install the shells the tests use
+        run: sudo apt-get update && sudo apt-get install --yes dash zsh
+
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy

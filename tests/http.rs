@@ -552,7 +552,7 @@ impl E2e {
 
 #[tokio::test]
 async fn e2e_first_command_right_after_open_on_a_slow_profile() {
-    for shell in [Shell::Bash, Shell::Dash] {
+    for shell in [Shell::Bash, Shell::Dash, Shell::Zsh] {
         let e2e = start_e2e(
             "e2e-slow",
             Options {

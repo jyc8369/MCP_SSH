@@ -30,6 +30,7 @@ use russh::{
 pub enum Shell {
     Bash,
     Dash,
+    Zsh,
 }
 
 impl Shell {
@@ -37,6 +38,7 @@ impl Shell {
         let candidates: &[&str] = match self {
             Shell::Bash => &["/usr/bin/bash", "/bin/bash"],
             Shell::Dash => &["/usr/bin/dash", "/bin/dash"],
+            Shell::Zsh => &["/usr/bin/zsh", "/bin/zsh"],
         };
         candidates
             .iter()
@@ -48,6 +50,7 @@ impl Shell {
         match self {
             Shell::Bash => "-bash",
             Shell::Dash => "-dash",
+            Shell::Zsh => "-zsh",
         }
     }
 }
@@ -98,9 +101,11 @@ impl FakeSsh {
             uuid::Uuid::new_v4().simple()
         ));
         fs::create_dir_all(home.join(".ssh")).unwrap();
-        for name in [".bash_profile", ".profile"] {
+        for name in [".bash_profile", ".profile", ".zprofile"] {
             fs::write(home.join(name), format!("{}\n", options.profile)).unwrap();
         }
+        // Without this file an interactive zsh asks to create one.
+        fs::write(home.join(".zshrc"), "").unwrap();
         let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
         let host_key = key.public_key().clone();
         let mut config = server::Config::default();
